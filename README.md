@@ -1,90 +1,75 @@
 # codex-dev-pipeline
 
-Un plugin Codex care reproduce conceptual un pipeline de dezvoltare multi-agent (echivalentul fluxului din Flowise), cu bucle de retry:
+Un plugin Codex care reproduce conceptual un pipeline de dezvoltare multi-agent, cu bucle de retry:
 
-```
+```text
 branch -> plan -> implement -> [review <-> fix, max 3 cicluri] -> verify
-   -> daca verify pica prima data: inapoi la implement (cu feedback), O SINGURA DATA
+   -> daca verify pica prima data: inapoi la implement, o singura data
    -> daca trece: Pull Request
-   -> daca pica si a doua oara: scrie esecul in task (fara merge)
+   -> daca pica si a doua oara: scrie esecul in task, fara merge
 ```
 
-Spre deosebire de varianta Flowise + runner, aici **nu exista infrastructura externa**: orchestrarea o face Codex (agentul principal + un subagent reviewer), iar limitele buclelor sunt instructiuni in skill.
+Nu exista infrastructura externa: orchestrarea o face Codex, prin agentul principal si un subagent reviewer.
 
 ## Structura
 
-```
+```text
 codex-dev-pipeline/
-├── marketplace.json                 # catalogul (pentru install din Git/local)
-├── dev-pipeline/                    # plugin-ul propriu-zis
-│   ├── .codex-plugin/
-│   │   └── plugin.json              # manifestul (obligatoriu)
-│   └── skills/
-│       └── dev-pipeline/
-│           └── SKILL.md             # orchestratorul: tot fluxul + buclele
-└── README.md
+|-- .agents/
+|   `-- plugins/
+|       `-- marketplace.json          # catalogul Codex marketplace
+|-- plugins/
+|   `-- dev-pipeline/                 # pluginul propriu-zis
+|       |-- .codex-plugin/
+|       |   `-- plugin.json           # manifestul pluginului
+|       `-- skills/
+|           `-- dev-pipeline/
+|               `-- SKILL.md          # orchestratorul fluxului
+`-- README.md
 ```
 
-## Initializare la prima rulare (automata)
+## Initializare la prima rulare
 
-Nu trebuie sa editezi `SKILL.md` pentru fiecare proiect. La prima rulare intr-un proiect nou, plugin-ul cauta `.dev-pipeline/project.md` in directorul curent; daca nu-l gaseste, te intreaba despre proiect (repo-uri si cai, tehnologii, unde e backlogul, branch principal, comenzi de test) si salveaza configul acolo. La rularile urmatoare il citeste direct si nu mai intreaba.
-
-Fisierul `.dev-pipeline/project.md` e lizibil si editabil — il poti ajusta manual oricand (s-a schimbat ceva in proiect) sau comite in repo ca sa-l aiba toata echipa. Asa, acelasi plugin merge identic pe orice proiect: unul sau mai multe repo-uri, cu sau fara backend/frontend, orice stack.
+La prima rulare intr-un proiect nou, pluginul cauta `.dev-pipeline/project.md` in directorul curent. Daca nu exista, intreaba despre proiect (repo-uri, tehnologii, backlog, branch principal, comenzi de test) si salveaza configuratia acolo. La rularile urmatoare citeste acel fisier direct.
 
 ## Inregistrare
 
-1. Pune folderul intr-un repo Git si fa push (ex. pe GitHub).
-2. Adauga-l ca marketplace in Codex, din Git:
-   ```
-   codex plugin marketplace add <user>/codex-dev-pipeline --ref main
-   ```
-   sau local, in timpul dezvoltarii:
-   ```
-   codex plugin marketplace add ./codex-dev-pipeline --type local
-   ```
-3. Instaleaza plugin-ul:
-   ```
-   codex plugin install dev-pipeline
-   ```
-4. Porneste o sesiune NOUA (plugin-urile se incarca la inceput de sesiune).
+Din GitHub:
 
-> Daca `source: local` cu `path: ./dev-pipeline` nu se rezolva la instalarea din Git, schimba intrarea din `marketplace.json` in:
-> ```json
-> "source": { "source": "git-subdir", "url": "https://github.com/<user>/codex-dev-pipeline.git", "path": "dev-pipeline" }
-> ```
+```powershell
+codex plugin marketplace add zatbogdan99/codex-dev-pipeline --ref main
+codex plugin add dev-pipeline@bogdan-plugins
+```
+
+Local, din radacina acestui repo:
+
+```powershell
+codex plugin marketplace add .
+codex plugin add dev-pipeline@bogdan-plugins
+```
+
+Porneste o sesiune Codex noua dupa instalare, ca pluginul si skill-urile lui sa fie incarcate.
 
 ## Folosire
 
-Doua moduri de intrare:
+Task existent:
 
-**A. Task existent** — ai deja taskul in backlog:
-```
+```text
 $dev-pipeline implementeaza task-50
 ```
-Porneste pipeline-ul direct pe TASK-50.
 
-**B. Prompt direct** — descrii o cerinta noua:
-```
+Prompt direct:
+
+```text
 $dev-pipeline fa o pagina noua de contact cu formular si validare
 ```
-Plugin-ul intai redacteaza un task complet (titlu, descriere, acceptance criteria) pe structura backlog-ului tau, il salveaza, **ti-l arata si te intreaba daca e ok**. Abia dupa confirmarea ta porneste implementarea. Daca vrei modificari la task, le ceri si le reface inainte sa continue.
 
-Pentru chestiile mici de zi cu zi, folosesti Codex normal — skill-ul nu se declanseaza decat daca ceri explicit pipeline-ul sau descrii un task care se potriveste descrierii lui (Codex tine in context doar metadata skill-ului, nu instructiunile complete, pana cand chiar il foloseste).
+In modul prompt direct, pluginul redacteaza intai un task complet cu acceptance criteria, il salveaza in backlog si cere confirmarea ta inainte sa porneasca implementarea.
 
-## Activare / dezactivare
+## Activare si dezactivare
 
-Starea on/off a fiecarui plugin se tine in `~/.codex/config.toml`. Daca vrei sa-l opresti temporar fara sa-l dezinstalezi, dezactiveaza-l de acolo (sau din browserul `/plugins` in TUI) si reporneste Codex. Dezinstalare completa: din detaliile plugin-ului in `/plugins` -> „Uninstall".
+Starea pluginurilor se tine in `~/.codex/config.toml`. Dupa schimbari de manifest sau skill, reinstaleaza pluginul si porneste o sesiune noua.
 
-## Doua note oneste
+## Note
 
-1. **Limitele sunt „soft".** „Maxim 3 cicluri" si „o singura reluare" sunt instructiuni pe care le respecta modelul (gpt-5.5 e bun la asta), NU un contor garantat in cod. Pentru garantie dura pe iteratii (sa nu se blocheze / sa nu arda cota niciodata), varianta cu cod de orchestrare (Codex ca MCP server + Agents SDK, in Python) ofera `while`-uri reale — dar cere API key (consum pe API, nu pe abonament).
-2. **Single-vendor.** Aici toate rolurile (plan/implement/review/verify) ruleaza pe modele OpenAI. „A doua opinie" independenta de la alt furnizor (Codex la review, Gemini la verify) — avantajul setup-ului tau Flowise — nu exista in aceasta varianta. E un compromis constient pentru simplitate si zero infrastructura.
-
-## Validare manifest (optional)
-
-Codex are un scaffolder oficial, `@plugin-creator`, util daca vrei sa regenerezi/validezi structura. Poti valida manifestul si in CI:
-```
-ajv validate -s <(codex app-server generate-json-schema) -d dev-pipeline/.codex-plugin/plugin.json
-```
-
-> Incrementeaza `version` in `plugin.json` la fiecare modificare de skill — Codex foloseste versiunea drept cheie de cache, deci un bump forteaza reinstalarea la urmatorul sync.
+Limitele de tip "maxim 3 cicluri" si "o singura reluare" sunt instructiuni pentru agent, nu contoare hard implementate in cod extern.
