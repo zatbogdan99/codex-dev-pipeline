@@ -1,0 +1,12 @@
+# Config generat la runtime de plugin (NU se comite din acest repo de plugin)
+.dev-pipeline/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor / IDE
+.idea/
+.vscode/
+*.swp
+*.swo

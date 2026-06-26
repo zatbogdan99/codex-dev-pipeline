@@ -1,0 +1,23 @@
+{
+  "name": "bogdan-plugins",
+  "interface": {
+    "displayName": "Bogdan — Plugin-uri proprii"
+  },
+  "plugins": [
+    {
+      "name": "dev-pipeline",
+      "source": {
+        "source": "local",
+        "path": "./dev-pipeline"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_FIRST_USE"
+      },
+      "category": "Development",
+      "interface": {
+        "displayName": "Dev Pipeline"
+      }
+    }
+  ]
+}
