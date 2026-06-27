@@ -1,5 +1,21 @@
 # codex-dev-pipeline
 
+## Instalare rapidă
+
+Instalarea pluginului se face cu aceste 2 comenzi:
+
+```powershell
+codex plugin marketplace add zatbogdan99/codex-dev-pipeline --ref main
+codex plugin add dev-pipeline@bogdan-plugins
+```
+
+Dacă marketplace-ul fusese deja adăugat și vrei doar să-l reîmprospătezi după push:
+
+```powershell
+codex plugin marketplace upgrade bogdan-plugins
+codex plugin add dev-pipeline@bogdan-plugins
+```
+
 Un plugin Codex care reproduce conceptual un pipeline de dezvoltare multi-agent, cu bucle de retry:
 
 ```text
