@@ -1,6 +1,6 @@
 {
   "name": "dev-pipeline",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Pipeline multi-agent pentru taskuri din backlog, cu fiecare pas de rationament rulat ca subagent IZOLAT (codex exec, context propriu). Accepta fie un task existent (ex. 'implementeaza task-50'), fie un prompt direct (caz in care creeaza intai un task detaliat cu acceptance criteria, cere confirmarea utilizatorului, apoi implementeaza). Flux: intake -> branch -> plan -> implement -> review<->fix (max 3 cicluri) -> verify (cu o reluare catre implement) -> Pull Request sau notare ca esuat. Orchestratorul coordoneaza si face git/teste determinist; planul, implementarea, review-ul si verify-ul ruleaza ca procese codex exec separate.",
   "author": {
     "name": "Bogdan"
