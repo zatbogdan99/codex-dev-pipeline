@@ -26,7 +26,16 @@ intake -> branch -> plan -> implement -> [review <-> fix, max 3 cicluri] -> veri
    -> daca pica si a doua oara: scrie esecul in task, fara merge
 ```
 
-Nu exista infrastructura externa: orchestrarea o face agentul principal (orchestratorul), care porneste cate un subagent izolat `codex exec` pentru fiecare pas de rationament (plan, implement, review, fix, verify) — read-only pentru plan/review/verify, workspace-write pentru implement/fix.
+Nu exista infrastructura externa: orchestrarea o face agentul principal. La fiecare rulare, inainte de orice mutatie, utilizatorul alege explicit intre subagenti Codex porniti nativ si procese copil `codex exec`.
+
+## Alegerea mecanismului de delegare
+
+Alegerea este obligatorie la FIECARE invocare si se aplica tuturor rolurilor acelei rulari:
+
+- **Spawn nativ:** disponibil numai daca sesiunea expune atat `spawn_agent`, cat si `wait_agent`. Fiecare rol primeste un agent nou cu `fork_turns: "none"`. API-ul nativ curent nu garanteaza sandbox/cwd per copil; rolurile read-only sunt protejate prin instructiuni stricte si un mutation guard care compara recursiv toate fisierele din workspace, inclusiv fisierele ignored si inputurile temporare.
+- **`codex exec`:** pastreaza procesele izolate cu sandbox `read-only` pentru plan/review/verify si `workspace-write` pentru implement/fix.
+
+Alegerea nu se salveaza in `project.md`, nu se preia din rularea precedenta si nu are default. Daca spawn-ul nativ nu este disponibil, orchestratorul explica acest lucru si cere confirmarea continuarii cu `codex exec`. Pipeline-ul nu creeaza taskuri, branch-uri si nu modifica workspace-ul pana nu primeste raspunsul. Nu exista fallback silentios si nu se amesteca backend-uri: numai esecul primului spawn, inainte de aparitia unui agent id, permite o inlocuire globala aprobata cu `exec`; dupa pornirea oricarui agent nativ, un esec opreste rularea.
 
 ## Structura
 
@@ -47,9 +56,9 @@ codex-dev-pipeline/
 
 ## Initializare la prima rulare
 
-La prima rulare intr-un proiect nou, pluginul cauta `.dev-pipeline/project.md` in directorul curent. Daca nu exista, intreaba despre proiect (repo-uri, tehnologii, backlog, branch principal, comenzi de build si de test, optional guard-ul prin git hooks) si salveaza configuratia acolo. La rularile urmatoare citeste acel fisier direct.
+La prima rulare intr-un proiect nou, dupa alegerea mecanismului de delegare, pluginul cauta `.dev-pipeline/project.md` in directorul curent. Daca nu exista, intreaba despre proiect (repo-uri, tehnologii, backlog, branch principal, comenzi de build si de test, optional guard-ul prin git hooks) si salveaza configuratia acolo. La rularile urmatoare citeste acel fisier direct, dar cere din nou alegerea mecanismului.
 
-La fiecare rulare, orchestratorul curata `.dev-pipeline/tmp/` de starea ramasa din rularile anterioare si scrie acolo fisierele de rol ale subagentilor (cu cai absolute), din sabloanele incluse in skill.
+La fiecare rulare, orchestratorul curata `.dev-pipeline/tmp/` de starea ramasa, scrie mecanismul ales in `DELEGATION_BACKEND` si genereaza fisierele de rol/job ale subagentilor cu cai absolute.
 
 ## Inregistrare
 
@@ -83,7 +92,7 @@ Prompt direct:
 $dev-pipeline fa o pagina noua de contact cu formular si validare
 ```
 
-In modul prompt direct, pluginul redacteaza intai un task complet cu acceptance criteria, il salveaza in backlog si cere confirmarea ta inainte sa porneasca implementarea.
+Ambele forme de folosire declanseaza mai intai alegerea mecanismului de delegare. In modul prompt direct, dupa aceasta alegere, pluginul redacteaza un task complet cu acceptance criteria, il salveaza in backlog si cere separat confirmarea ta inainte sa porneasca implementarea.
 
 ## Activare si dezactivare
 
@@ -101,4 +110,4 @@ Limite cunoscute: `gh pr merge` nu poate fi blocat local (se decide pe server), 
 
 ## Note
 
-Limitele de tip "maxim 3 cicluri" si "o singura reluare" sunt instructiuni pentru agent, nu contoare hard implementate in cod extern. Exceptie, daca activezi guard-ul prin git hooks: interdictia de commit/push inainte de Done si de merge local devine dura. Separat, granita read-only vs write a subagentilor E dura oricum — o impune sandbox-ul `codex exec`.
+Limitele de tip "maxim 3 cicluri" si "o singura reluare" sunt instructiuni pentru agent, nu contoare hard implementate in cod extern. Exceptie, daca activezi guard-ul prin git hooks: interdictia de commit/push inainte de Done si de merge local devine dura. Granita read-only vs write este impusa tehnic de sandbox numai in mecanismul `codex exec`; in spawn nativ este o regula de rol verificata detectiv prin mutation guard.

@@ -1,7 +1,7 @@
 {
   "name": "dev-pipeline",
-  "version": "0.6.0",
-  "description": "Pipeline multi-agent pentru taskuri din backlog, cu fiecare pas de rationament rulat ca subagent IZOLAT (codex exec, context propriu). Accepta fie un task existent (ex. 'implementeaza task-50'), fie un prompt direct (caz in care creeaza intai un task detaliat cu acceptance criteria, cere confirmarea utilizatorului, apoi implementeaza). Flux: intake -> branch -> plan -> implement -> review<->fix (max 3 cicluri) -> verify (cu o reluare catre implement) -> Pull Request sau notare ca esuat. Orchestratorul coordoneaza si face git/teste determinist; planul, implementarea, review-ul si verify-ul ruleaza ca procese codex exec separate.",
+  "version": "0.7.0",
+  "description": "Pipeline multi-agent pentru taskuri din backlog sau cerinte noi, pana la Pull Request. La fiecare rulare, utilizatorul alege obligatoriu intre subagenti Codex porniti nativ si procese codex exec izolate; fluxul si limitele de retry raman aceleasi.",
   "author": {
     "name": "Bogdan"
   },
@@ -16,13 +16,14 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "Dev Pipeline",
-    "shortDescription": "Implementeaza un task din backlog sau o cerinta data direct ca prompt, pana la PR.",
-    "longDescription": "Reproduce un pipeline de dezvoltare cu roluri (plan, implement, review, verify), unde FIECARE pas de rationament ruleaza ca subagent izolat (proces codex exec cu context propriu): cel care verifica nu e acelasi creier care a scris codul. Orchestratorul coordoneaza fluxul si face operatiile git + build/teste determinist. Bucle de retry cu limite dure: review<->fix de maxim 3 cicluri, plus o singura reluare catre implement daca verificarea pe criteriile de acceptare nu trece prima data. Accepta doua moduri de intrare: un task existent din backlog, sau un prompt direct pe care il transforma intai intr-un task detaliat (cu acceptance criteria) si il confirma cu utilizatorul inainte de implementare. Final cu Pull Request (fara merge automat) sau cu o sectiune de esec scrisa in task.",
+    "shortDescription": "Task existent sau cerinta noua pana la PR, cu alegerea subagentilor la fiecare rulare.",
+    "longDescription": "Orchestreaza planificarea, implementarea, review-ul, fixurile si verificarea finala. La fiecare rulare, utilizatorul alege explicit mecanismul de delegare: subagenti Codex nativi sau procese codex exec separate. Alegerea se aplica tuturor rolurilor din rularea curenta si nu este reutilizata implicit la urmatoarea rulare. In modul codex exec, plan/review/verify ruleaza read-only, iar implement/fix cu workspace-write. Ambele moduri pastreaza acelasi flux, aceleasi limite de retry, operatiile git/build/test deterministe si finalul cu Pull Request sau task marcat ca esuat.",
     "developerName": "Bogdan",
     "category": "Development",
     "capabilities": [
       "Read",
-      "Write"
+      "Write",
+      "Interactive"
     ],
     "brandColor": "#10A37F",
     "defaultPrompt": [
