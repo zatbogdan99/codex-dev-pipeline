@@ -25,7 +25,7 @@ Acesta este PRIMUL pas al FIECAREI rulari, inainte de Pasul P, Intake, creare de
 3. Daca spawn-ul nativ NU este disponibil, spune clar acest lucru si INTREABA: „Spawn-ul nativ nu este disponibil in aceasta sesiune. Continui cu codex exec?". ASTEAPTA confirmarea; daca utilizatorul refuza, opreste rularea.
 4. Nu presupune un default, nu reutiliza alegerea unei rulari anterioare si nu o salva in `.dev-pipeline/project.md`. Alegerea este obligatorie din nou la fiecare invocare a skill-ului.
 5. Pastreaza mecanismul ales neschimbat pentru TOATE rolurile rularii. Dupa ce exista `<TMP>`, scrie alegerea in `<TMP>/DELEGATION_BACKEND` (`native` sau `exec`) doar ca marker temporar.
-6. Daca utilizatorul a ales nativ si PRIMUL apel de spawn esueaza inainte sa returneze un agent id, poti intreba daca doreste inlocuirea GLOBALA a mecanismului cu `codex exec`; numai dupa acord actualizezi `<TMP>/DELEGATION_BACKEND`, iar toate rolurile rularii vor folosi `exec`. Dupa ce orice agent nativ a primit un id, NU mai schimba mecanismul in acea rulare: asteapta starea terminala, inspecteaza workspace-ul si opreste rularea. O eventuala continuare cu `exec` este o rulare noua, cu un nou Pas D.
+6. Daca utilizatorul a ales nativ si PRIMUL apel de spawn esueaza inainte sa returneze un agent id — sau daca mutation guard-ul nu poate produce snapshot-ul cerut inaintea primului spawn — poti intreba daca doreste inlocuirea GLOBALA a mecanismului cu `codex exec`; numai dupa acord actualizezi `<TMP>/DELEGATION_BACKEND`, iar toate rolurile rularii vor folosi `exec`. Dupa ce orice agent nativ a primit un id, NU mai schimba mecanismul in acea rulare: asteapta starea terminala, inspecteaza workspace-ul si opreste rularea. O eventuala continuare cu `exec` este o rulare noua, cu un nou Pas D.
 
 ## Pasul P — Context de proiect (initializat la prima rulare)
 
@@ -45,7 +45,7 @@ Intrebari de initializare:
 6. Care e **branch-ul principal** (`main` / `master` / altul)? Daca nu stie, noteaza „auto" — il detectezi tu la rulare.
 7. **Comenzile de build si de test** per repo (sau „fara build" / „fara teste"). Build-ul e rulat de orchestrator dupa implement/fix si la verify, ca verificare timpurie.
 8. (Optional) Conventia de denumire a branch-urilor (implicit: `ticket/<id>-<slug>`).
-9. (Optional) Model/efort pentru subagentii `codex exec` (implicit: modelul configurat in Codex; spawn-ul nativ foloseste runtime-ul sesiunii).
+9. (Optional) Model/efort pentru subagentii `codex exec` (implicit: modelul configurat in Codex, cu reasoning effort `max`). ATENTIE: acest efort se aplica DOAR mecanismului `exec`; spawn-ul nativ foloseste runtime-ul sesiunii, deci acolo subagentii mostenesc efortul din `~/.codex/config.toml`, nu valoarea de aici.
 10. (Optional) **Guard dur prin git hooks locale?** (da/nu; implicit NU). Daca da, pipeline-ul instaleaza in fiecare repo hook-uri `pre-commit`/`pre-merge-commit`/`pre-push` care blocheaza HARD commit/push/merge in timpul rularii — vezi sectiunea „Guard optional (git hooks)".
 
 Scrie `.dev-pipeline/project.md` clar si structurat (sectiuni: Proiect, Repo-uri, Backlog, Branch principal, Comenzi de build si test, Conventii, Guard). Poate fi editat manual oricand si comis in repo ca sa fie partajat de echipa.
@@ -88,34 +88,41 @@ Pastreaza aceleasi fisiere de intrare si iesire indiferent de mecanism. Diferent
 ### Mecanismul `native`
 
 1. Apeleaza instrumentul nativ de spawn DIRECT, nu prin shell si nu dintr-un executor de comenzi: `task_name` = `call_id`, `fork_turns` = `"none"` obligatoriu, iar `message` indica `job-<call_id>.md`.
-2. Asteapta finalizarea cu instrumentul nativ de wait, in intervale de maximum 60 de secunde, comunicand progresul utilizatorului. Un timeout inseamna numai ca agentul inca ruleaza: continua sa astepti si NU porni un duplicat. Scrie TU mesajul final livrat orchestratorului in `<TMP>/raw-<call_id>.md` si apoi in output-ul normalizat.
+2. Asteapta finalizarea cu instrumentul nativ de wait, in intervale de maximum 60 de secunde, comunicand progresul utilizatorului. Un timeout inseamna numai ca agentul inca ruleaza: continua sa astepti si NU porni un duplicat. Scrie TU mesajul final livrat orchestratorului in `<TMP>/raw-<call_id>.md` si apoi in output-ul normalizat. Aceasta regula de asteptare se aplica EXCLUSIV unui agent deja pornit; NU o aplica operatiilor proprii ale orchestratorului (snapshot de guard, build, teste), unde un timp lung nu e progres, ci simptom — acolo respecta bugetele explicite.
 3. Pentru implement/fix multi-repo poti porni in paralel cate un agent pe repo-uri fizic distincte, in limita sloturilor disponibile. Nu porni doi writeri pe acelasi repo; foloseste job-uri si output-uri distincte si asteapta-i pe toti inainte de build/test.
 4. Interzice explicit fiecarui agent nativ sa porneasca alti subagenti. Daca agentul esueaza dupa ce a pornit, nu relansa orbeste rolul prin `codex exec`.
 
 ### Mutation guard pentru joburile native read-only
 
-API-ul nativ curent poate sa nu ofere `sandbox` sau `cwd` per copil. Pentru planner/reviewer/verifier, read-only este o regula stricta de rol plus un guard detectiv, nu o granita de securitate:
+API-ul nativ curent poate sa nu ofere `sandbox` sau `cwd` per copil. Pentru planner/reviewer/verifier, read-only este o regula stricta de rol plus un guard detectiv, nu o granita de securitate.
+
+Guard-ul se sprijina in primul rand pe **git**, care vede deja instantaneu orice modificare de fisier tracked sau untracked. Hash-uirea manuala acopera numai ce git NU vede. Guard-ul trebuie sa fie IEFTIN: un snapshot corect configurat dureaza secunde, nu minute.
 
 1. Creeaza `<GUARD>` intr-un director temporar al sistemului, unic pentru `run_id` si aflat in afara `<WS>` si a tuturor repo-urilor configurate. Nu comunica agentului aceasta cale.
-2. Inainte de spawn, salveaza in `<GUARD>/before-<call_id>.json`: pentru fiecare repo, HEAD/ref, checksum-ul indexului si `git status --porcelain=v2 --untracked-files=all`; plus un manifest recursiv `cale relativa + tip + dimensiune + SHA-256` pentru TOATE fisierele din `<WS>` si din orice repo configurat aflat in afara lui. Include fisiere tracked, untracked si ignored, backlogul si toate inputurile semantice din `<TMP>`; exclude numai directoarele interne `.git` si artefactele guard-ului aflate deja in `<GUARD>`. Nu urma symlink-uri/junction-uri in afara radacinilor; inregistreaza legatura insasi.
-3. Dupa finalizarea agentului, regenereaza exact aceeasi stare in `<GUARD>/after-<call_id>.json` INAINTE sa scrii `raw-<call_id>.md`, sa normalizezi raspunsul sau sa accepti output-ul.
-4. Daca snapshot-urile difera, nu accepta verdictul, scrie delta in `<GUARD>/mutation-<call_id>.md`, opreste pipeline-ul, pastreaza modificarile si artefactele pentru inspectie si cere directie; NU face revert automat. Daca snapshot-ul complet nu poate fi produs sau comparat, nu porni jobul nativ read-only: opreste rularea si explica faptul ca este necesara o rulare noua cu `exec` pentru sandbox tehnic.
-5. Daca snapshot-urile sunt identice, poti sterge artefactele acelui call dupa ce output-ul a fost acceptat. Guard-ul poate detecta schimbari, dar nu atribuie autorul si nu este tamper-proof.
+2. Inainte de spawn, salveaza in `<GUARD>/before-<call_id>.json`:
+   - **Starea git**, pentru FIECARE repo din `project.md`: HEAD, ref-ul curent, checksum-ul indexului si `git status --porcelain=v2 --untracked-files=all`. Asta acopera integral fisierele tracked si untracked din repo-uri — nu le mai hash-ui separat.
+   - **Un manifest RESTRANS** `cale relativa + tip + dimensiune + SHA-256`, DOAR pentru: folderul de backlog si inputurile semantice din `<TMP>` (`task.md`, `plan.md`, `criteria.md`, `diff.patch`, `issues.md`, `nits.md`, `missing.md`, `role-*.md`). Nimic altceva. Manifestul are ordinul de marime al sutelor de fisiere, nu al sutelor de mii.
+3. **Exclude MEREU** din manifest, chiar daca se afla in `<WS>`: orice cale ignorata de git (`git check-ignore`), directoarele `.git`, `node_modules`, `.angular`, `dist`, `build`, `out`, `target`, `.gradle`, `.venv`, `__pycache__`, `.next`, `.nuxt`, `coverage`, `.cache`, `.turbo`, `.pytest_cache`, artefactele guard-ului, precum si fisierele de lucru pe care le scrii TU intre snapshot-uri (`raw-*.md`, `job-*.md`, `test-results.txt`, `implement-summary-*.md`, `fix-summary-*.md`, `review-verdict.md`, `verify-verdict.md`, markerele `PIPELINE_ACTIVE` / `DONE_GATE` / `DELEGATION_BACKEND`). Un fisier ignorat de git nu face parte din livrabil, iar un cache de build se modifica singur si ar produce doar false positives. Pe Windows, manifestul restrans evita si cazul cailor peste MAX_PATH (260 de caractere), practic garantat prezente in `node_modules`. Nu urma symlink-uri/junction-uri in afara radacinilor; inregistreaza legatura insasi.
+4. **Buget dur:** daca un snapshot depaseste 60 de secunde, NU este o asteptare legitima — este o eroare de configurare (aproape mereu: `<WS>` e un folder umbrela cu dependinte, sau excluderile de la punctul 3 nu s-au aplicat). Opreste-l, spune utilizatorului cate fisiere ai enumerat si ce ar trebui exclus, si NU il relua identic. Nu narezi progresul snapshot-ului la interval — regula de raportare la 60 de secunde e pentru asteptarea AGENTULUI, nu pentru guard. Daca implementezi snapshot-ul ca script, nu-l lasa sa moara la primul fisier necitibil: raporteaza calea si trateaz-o ca eroare de configurare.
+5. Dupa finalizarea agentului, regenereaza exact aceeasi stare in `<GUARD>/after-<call_id>.json` INAINTE sa scrii `raw-<call_id>.md`, sa normalizezi raspunsul sau sa accepti output-ul.
+6. Daca snapshot-urile difera, nu accepta verdictul, scrie delta in `<GUARD>/mutation-<call_id>.md`, opreste pipeline-ul, pastreaza modificarile si artefactele pentru inspectie si cere directie; NU face revert automat.
+7. Daca snapshot-ul nu poate fi produs sau comparat (eroare de citire, cale prea lunga, buget depasit), NU porni jobul nativ read-only. Daca niciun agent nativ nu a primit inca un id, aplica fallback-ul din „Fallback sigur" — poti cere acordul utilizatorului pentru comutarea GLOBALA pe `exec`, in aceeasi rulare. Daca un agent nativ a pornit deja, opreste rularea si explica de ce e nevoie de o rulare noua cu `exec` pentru sandbox tehnic.
+8. Daca snapshot-urile sunt identice, poti sterge artefactele acelui call dupa ce output-ul a fost acceptat. Guard-ul poate detecta schimbari, dar nu atribuie autorul si nu este tamper-proof.
 
 ### Mecanismul `exec`
 
 1. Ruleaza procesul cu sandbox-ul rolului si cu job-ul comun:
-   `codex exec --sandbox <mod> --skip-git-repo-check --config model_reasoning_effort="xhigh" --output-last-message "<TMP>/raw-<call_id>.md" "Citeste fisierul <TMP>/job-<call_id>.md si executa exclusiv jobul descris acolo."`
+   `codex exec --sandbox <mod> --skip-git-repo-check --config model_reasoning_effort="max" --output-last-message "<TMP>/raw-<call_id>.md" "Citeste fisierul <TMP>/job-<call_id>.md si executa exclusiv jobul descris acolo."`
    - `<mod>` = **`read-only`** pentru **plan / review / verify**; **`workspace-write`** pentru **implement / fix**.
    - **cwd:** pentru **implement/fix**, radacina repo-ului in care se scrie (cate un subagent per repo cu schimbari); pentru **plan/review/verify**, radacina workspace-ului `<WS>` (sandbox-ul read-only poate citi de oriunde, iar in multi-repo acesti pasi au nevoie de vedere peste toate repo-urile).
-   - **Modelul:** implicit cel configurat in Codex; omite `--model`. Daca `project.md` fixeaza model/efort, foloseste-le; daca modelul nu suporta `xhigh`, reia o singura data fara configurarea efortului.
+   - **Modelul:** implicit cel configurat in Codex; omite `--model`. Daca `project.md` fixeaza model/efort, foloseste-le. Efortul implicit este `max` (cel mai ridicat nivel general disponibil). Daca modelul nu suporta `max`, coboara O SINGURA TREAPTA pe scara `max` → `xhigh` → fara configurarea efortului, cate o reluare per treapta, si noteaza in raport ce nivel a fost acceptat.
    - **Dependinte/retea:** dependintele le instaleaza numai orchestratorul. Subagentii nu instaleaza pachete si nu folosesc reteaua, indiferent de mecanism.
 2. Rezultatul brut aterizeaza in `raw-<call_id>.md`; orchestratorul il valideaza si il copiaza in output-ul normalizat din contractul comun.
 
 ### Fallback sigur
 
 - Nu schimba mecanismul automat si nu amesteca backend-uri in aceeasi rulare.
-- Trecerea la `exec` este permisa numai daca PRIMUL spawn nativ esueaza inainte sa returneze un id, deci niciun agent nativ nu a pornit. Cere acordul utilizatorului pentru inlocuirea GLOBALA, apoi actualizeaza `<TMP>/DELEGATION_BACKEND`; toate rolurile vor folosi `exec`.
+- Trecerea la `exec` este permisa numai cat timp niciun agent nativ nu a pornit: fie PRIMUL spawn nativ esueaza inainte sa returneze un id, fie mutation guard-ul nu poate produce snapshot-ul inaintea primului spawn. Cere acordul utilizatorului pentru inlocuirea GLOBALA, apoi actualizeaza `<TMP>/DELEGATION_BACKEND`; toate rolurile vor folosi `exec`.
 - Daca orice apel nativ a returnat deja un id, asteapta agentul pana devine terminal. La esec, verifica mutation guard-ul pentru rolurile read-only sau salveaza statusul si diff-ul pentru writeri, apoi opreste rularea fara sa pornesti `exec`.
 - Daca utilizatorul doreste ulterior `exec`, incepe o rulare noua, care cere din nou alegerea la Pasul D si continua explicit din starea inspectata; nu o prezenta ca retry al aceleiasi rulari.
 - Daca exista mutatii neasteptate sau nu poti stabili daca writerul mai ruleaza, opreste-te. Nu porni un al doilea agent peste el.
