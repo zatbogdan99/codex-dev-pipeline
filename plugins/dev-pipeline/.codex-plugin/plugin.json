@@ -1,7 +1,7 @@
 {
   "name": "dev-pipeline",
-  "version": "0.7.0",
-  "description": "Pipeline multi-agent pentru taskuri din backlog sau cerinte noi, pana la Pull Request. La fiecare rulare, utilizatorul alege obligatoriu intre subagenti Codex porniti nativ si procese codex exec izolate; fluxul si limitele de retry raman aceleasi.",
+  "version": "1.0.0",
+  "description": "Pipeline multi-agent pentru taskuri din backlog sau cerinte noi, pana la Pull Request. La fiecare rulare, utilizatorul alege obligatoriu intre subagenti Codex porniti nativ si procese codex exec izolate. Sase roluri (planner, implementer, reviewer, securitate, fixer, verifier), fiecare cu context propriu. Contoarele, poarta de commit, baseline-ul de diff, validarea verdictelor si mutation guard-ul sunt impuse in cod, nu in prompt; git hook-urile blocheaza hard commit/push/merge inainte de Done.",
   "author": {
     "name": "Bogdan"
   },
@@ -10,6 +10,7 @@
     "workflow",
     "multi-agent",
     "code-review",
+    "security-review",
     "backlog",
     "pipeline"
   ],
@@ -17,7 +18,7 @@
   "interface": {
     "displayName": "Dev Pipeline",
     "shortDescription": "Task existent sau cerinta noua pana la PR, cu alegerea subagentilor la fiecare rulare.",
-    "longDescription": "Orchestreaza planificarea, implementarea, review-ul, fixurile si verificarea finala. La fiecare rulare, utilizatorul alege explicit mecanismul de delegare: subagenti Codex nativi sau procese codex exec separate. Alegerea se aplica tuturor rolurilor din rularea curenta si nu este reutilizata implicit la urmatoarea rulare. In modul codex exec, plan/review/verify ruleaza read-only, iar implement/fix cu workspace-write. Ambele moduri pastreaza acelasi flux, aceleasi limite de retry, operatiile git/build/test deterministe si finalul cu Pull Request sau task marcat ca esuat.",
+    "longDescription": "Orchestreaza planificarea, implementarea, review-ul, analiza de securitate, fixurile si verificarea finala. La fiecare rulare, utilizatorul alege explicit mecanismul de delegare: subagenti Codex nativi sau procese codex exec separate. Alegerea se aplica tuturor rolurilor din rularea curenta si nu este reutilizata implicit la urmatoarea rulare. In modul codex exec, plan/review/security/verify ruleaza read-only, iar implement/fix cu workspace-write; verdictele JSON sunt impuse structural prin --output-schema. In modul nativ, rolurile read-only sunt verificate printr-un mutation guard. Limitele buclelor, poarta de commit si extragerea criteriilor traiesc in cod si refuza cand bugetul e consumat. Fluxul se opreste la Pull Request sau la task marcat ca esuat; merge-ul ramane al omului.",
     "developerName": "Bogdan",
     "category": "Development",
     "capabilities": [

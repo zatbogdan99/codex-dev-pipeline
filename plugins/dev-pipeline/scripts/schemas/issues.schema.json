@@ -1,0 +1,26 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Verdict de review sau de securitate",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["issues"],
+  "properties": {
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "severity", "repo", "criterion", "file", "detail", "evidence"],
+        "properties": {
+          "id": { "type": "string", "description": "R<ciclu>-<n> pentru reviewer, S<ciclu>-<n> pentru securitate. La reraportarea unei constatari mai vechi, ACELASI id." },
+          "severity": { "type": "string", "enum": ["blocker", "major", "nit"] },
+          "repo": { "type": ["string", "null"], "description": "Numele repo-ului, sau null cu un singur repo." },
+          "criterion": { "type": ["string", "null"], "description": "ID-ul criteriului atins (ex. AC3), sau null daca nu tine de un criteriu anume." },
+          "file": { "type": ["string", "null"], "description": "cale:linie, sau null." },
+          "detail": { "type": "string", "description": "Ce si unde, concret." },
+          "evidence": { "type": ["string", "null"], "description": "Citat din diff sau din cod, sau null." }
+        }
+      }
+    }
+  }
+}

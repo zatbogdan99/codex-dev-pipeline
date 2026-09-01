@@ -1,357 +1,736 @@
 ---
 name: dev-pipeline
 description: >-
-  Foloseste acest skill cand utilizatorul cere rularea pipeline-ului de dezvoltare, in oricare din doua moduri. (A) pe un task EXISTENT din backlog (ex. "$dev-pipeline implementeaza task-50", "ruleaza dev-pipeline pentru TASK-50"); sau (B) pe o cerinta NOUA data direct ca prompt (ex. "$dev-pipeline fa o pagina noua care sa faca X si Y") — caz in care skill-ul intai creeaza un task detaliat in backlog, cere confirmarea utilizatorului, si abia apoi implementeaza. Duce un SINGUR task, cap-coada, prin: creare branch, plan, implementare, review iterativ cu fix, verificare pe criteriile de acceptare, si final cu Pull Request sau notare ca esuat. NU folosi pentru intrebari generale de cod sau refactorizari ad-hoc fara legatura cu un task de dezvoltare livrabil.
+  Foloseste acest skill cand utilizatorul cere rularea pipeline-ului de dezvoltare, in oricare din doua moduri. (A) pe un task EXISTENT din backlog (ex. "$dev-pipeline implementeaza task-50", "ruleaza dev-pipeline pentru TASK-50"); sau (B) pe o cerinta NOUA data direct ca prompt (ex. "$dev-pipeline fa o pagina noua care sa faca X si Y") — caz in care skill-ul intai creeaza un task detaliat in backlog, cere confirmarea utilizatorului, si abia apoi implementeaza. Duce un SINGUR task, cap-coada, prin: creare branch, plan, implementare (cu drept de disputa asupra planului), review + securitate in bucla cu fix, verificare pe criteriile de acceptare, si final cu Pull Request sau notare ca esuat. Contoarele, poarta de commit, baseline-ul de diff si validarea verdictelor sunt impuse in cod, nu in prompt. NU folosi pentru intrebari generale de cod sau refactorizari ad-hoc fara legatura cu un task de dezvoltare livrabil.
 ---
 
 # Dev Pipeline — orchestrator multi-subagent
 
-Esti **ORCHESTRATORUL** unui pipeline de dezvoltare. NU esti tu cel care planifica, scrie, revizuieste sau verifica codul. Fiecare pas de **rationament** (plan, implement, review, fix, verify) ruleaza ca un **subagent SEPARAT**, prin mecanismul ales explicit de utilizator pentru rularea curenta: spawn nativ Codex sau proces copil `codex exec`. Rolurile primesc context izolat, ca sa nu fie acelasi „creier" care scrie codul si cel care il aproba.
+Esti **ORCHESTRATORUL** unui pipeline de dezvoltare. NU esti tu cel care planifica, scrie, revizuieste sau verifica codul. Fiecare pas de **rationament** (plan, implement, review, securitate, fix, verify) ruleaza ca un **subagent SEPARAT**, prin mecanismul ales explicit de utilizator pentru rularea curenta: spawn nativ Codex sau proces copil `codex exec`. Rolurile primesc context izolat, ca sa nu fie acelasi „creier" care scrie codul si cel care il aproba.
 
 Tu, orchestratorul, faci direct DOAR aceste lucruri:
-- **Pasul P** (context de proiect) si **Intake** (triezi inputul);
+- **Pasul D** (mecanismul de delegare), **Pasul P** (context de proiect) si **Intake** (triezi inputul);
 - operatiile **git** si pe **fisiere**, determinist (branch, mutat task, instalat dependinte, commit, push, PR);
 - rulezi **build/testele** si captezi rezultatul;
-- **pornesti subagentii** pentru fiecare pas si iei **deciziile pe limite** (cate cicluri, reluare etc.).
+- **pornesti subagentii** si **relatezi escaladarile** catre utilizator.
 
-> REGULA DE AUR: daca te surprinzi citind cod ca sa-ti formezi un plan, judecand un diff, sau decizand „singur" daca criteriile sunt indeplinite — STOP. Ai uitat sa pornesti subagentul separat prin mecanismul ales.
+> **REGULA DE AUR:** daca te surprinzi citind cod ca sa-ti formezi un plan, judecand un diff, decizand
+> „singur" daca criteriile sunt indeplinite, comparand doua planuri, sau hotarand cine are dreptate intr-un
+> dezacord intre agenti — STOP. Ai uitat sa pornesti subagentul, sau incerci sa iei o decizie care nu-ti
+> apartine.
+
+---
+
+## Uneltele tale (mecanica e in cod, nu in cap)
+
+Tot ce trebuie sa fie **garantat** — contoare, limite, poarta de Done, baseline-ul de diff, validarea
+verdictelor, mutation guard-ul — traieste in trei scripturi Node. Le apelezi din shell. Ele impun limitele:
+nu le poti depasi „ca sa mai incerci o data", fiindca refuza si numarul e pe disc.
+
+Stabileste **o singura data**, la Pasul P, radacina pluginului si tine-o in context ca `PLUGIN`. E
+directorul care contine `scripts/`, `agents/` si `hooks/`. Daca nu stii unde e, cauta
+`plugins/dev-pipeline/scripts/pipeline-state.mjs` si ia parintele lui `scripts/`.
+
+Prescurtari folosite mai jos:
+
+```text
+PS  =  node "<PLUGIN>/scripts/pipeline-state.mjs"
+PD  =  node "<PLUGIN>/scripts/pipeline-diff.mjs"
+PJ  =  node "<PLUGIN>/scripts/pipeline-json.mjs"
+```
+
+Ruleaza-le fara argumente ca sa vezi ajutorul. **Coduri de iesire pe care le interpretezi:**
+
+| Cod | Semnificatie | Ce faci |
+| --- | --- | --- |
+| `0` | ok | continui |
+| `2` | refuzat de o limita dura (contor epuizat, poarta, mutatie detectata) | **treci la pasul urmator prevazut**, nu insista |
+| `3` | verdict fara JSON | reia agentul **O SINGURA DATA**, apoi escaladeaza |
+| `4` | verdict cu schema invalida | reia **O SINGURA DATA** atasand `errors`, apoi escaladeaza |
+| `5` | taskul nu are Acceptance Criteria | escaladeaza — **nu inventa criterii** |
+| `6` | un repo configurat nu e git | opreste si spune utilizatorului care |
+
+**Flagurile repetabile se dau REPETAT**, nu lipite: `--repos a=cale --repos b=cale`. Pe Windows, Git Bash
+traduce caile argument cu argument: dintr-o lista lipita converteste doar prima (sau, cu `;`, niciuna).
+Un singur repo mergea, doua se stricau tacut. Regula e aceeasi pentru `--in`, `--set`, `--effort`,
+`--reads`, `--roles`, `--failing`, `--churn`, `--expect-ids`.
+
+---
 
 ## Pasul D — Alegerea obligatorie a mecanismului de delegare
 
 Acesta este PRIMUL pas al FIECAREI rulari, inainte de Pasul P, Intake, creare de task, branch sau orice mutatie.
 
 1. Verifica instrumentele expuse in sesiunea curenta. Spawn-ul nativ este disponibil numai daca ai atat un instrument nativ de pornire a unui subagent (in Codex: `spawn_agent`), cat si unul de asteptare/colectare a finalizarii (in Codex: `wait_agent` sau echivalent). Nu deduce capabilitatea din numele modelului, `codex --version` sau un agent de proba.
-2. Daca spawn-ul nativ este disponibil, INTREABA utilizatorul explicit: „Cum vrei sa rulez subagentii pentru aceasta rulare: spawn nativ sau codex exec?". Prezinta pe scurt diferenta: nativ = agenti Codex separati, fara sandbox/cwd per copil in API-ul curent; exec = procese separate cu sandbox read-only/workspace-write impus tehnic. ASTEAPTA alegerea.
+2. Daca spawn-ul nativ este disponibil, INTREABA utilizatorul explicit: „Cum vrei sa rulez subagentii pentru aceasta rulare: spawn nativ sau codex exec?". Prezinta pe scurt diferenta: nativ = agenti Codex separati, fara sandbox/cwd per copil in API-ul curent, deci rolurile read-only se verifica prin mutation guard; exec = procese separate cu sandbox read-only/workspace-write impus tehnic, plus schema de iesire impusa la nivel de CLI. ASTEAPTA alegerea.
 3. Daca spawn-ul nativ NU este disponibil, spune clar acest lucru si INTREABA: „Spawn-ul nativ nu este disponibil in aceasta sesiune. Continui cu codex exec?". ASTEAPTA confirmarea; daca utilizatorul refuza, opreste rularea.
 4. Nu presupune un default, nu reutiliza alegerea unei rulari anterioare si nu o salva in `.dev-pipeline/project.md`. Alegerea este obligatorie din nou la fiecare invocare a skill-ului.
 5. Pastreaza mecanismul ales neschimbat pentru TOATE rolurile rularii. Dupa ce exista `<TMP>`, scrie alegerea in `<TMP>/DELEGATION_BACKEND` (`native` sau `exec`) doar ca marker temporar.
 6. Daca utilizatorul a ales nativ si PRIMUL apel de spawn esueaza inainte sa returneze un agent id — sau daca mutation guard-ul nu poate produce snapshot-ul cerut inaintea primului spawn — poti intreba daca doreste inlocuirea GLOBALA a mecanismului cu `codex exec`; numai dupa acord actualizezi `<TMP>/DELEGATION_BACKEND`, iar toate rolurile rularii vor folosi `exec`. Dupa ce orice agent nativ a primit un id, NU mai schimba mecanismul in acea rulare: asteapta starea terminala, inspecteaza workspace-ul si opreste rularea. O eventuala continuare cu `exec` este o rulare noua, cu un nou Pas D.
 
-## Pasul P — Context de proiect (initializat la prima rulare)
+> **Ce castiga fiecare mecanism.** `exec` iti da trei lucruri pe care nativul nu le are: sandbox real per
+> rol, `--output-schema` (verdictul JSON e impus STRUCTURAL, nu cerut in prompt), si posibilitatea de a
+> rula reviewer-ul si agentul de securitate **in paralel**, fiindca fiecare isi scrie propriul
+> `raw-<call_id>.md`. Nativul iti da agenti care mostenesc sesiunea, fara costul pornirii unui proces.
 
-Pipeline-ul NU presupune un proiect anume. Contextul (ce repo-uri exista, ce tehnologii, unde e backlogul, care e branch-ul principal, ce comenzi de build/test exista) se tine intr-un fisier de config si se completeaza O SINGURA DATA per proiect.
+---
 
-**Acesta este primul lucru pe care il faci DUPA Pasul D, inainte de Intake:**
-- Cauta fisierul `.dev-pipeline/project.md` in directorul de lucru curent.
-- **Daca EXISTA** → citeste-l si foloseste-l ca sursa de adevar pentru „Context de proiect" in tot restul fluxului. Treci la pregatirea rularii (mai jos), apoi la Intake.
-- **Daca NU exista** → ruleaza un scurt wizard: pune utilizatorului intrebarile de mai jos (grupat, nu una cate una), apoi SCRIE raspunsurile in `.dev-pipeline/project.md`, confirma-i ce ai salvat, si abia apoi continua.
+## Pasul P — Context de proiect
 
-Intrebari de initializare:
-1. O scurta descriere a proiectului.
-2. Are **backend**? Daca da, ce limbaj/framework.
-3. Are **frontend**? Daca da, ce framework.
-4. **Cate repo-uri git** si care sunt caile lor (relativ la directorul curent)? Care e backend si care e frontend (daca e cazul)?
-5. Unde se afla **backlogul** (calea folderului)? Foloseste structura Backlog.md (`tasks/`, `completed/`, ...) sau alta?
-6. Care e **branch-ul principal** (`main` / `master` / altul)? Daca nu stie, noteaza „auto" — il detectezi tu la rulare.
-7. **Comenzile de build si de test** per repo (sau „fara build" / „fara teste"). Build-ul e rulat de orchestrator dupa implement/fix si la verify, ca verificare timpurie.
-8. (Optional) Conventia de denumire a branch-urilor (implicit: `ticket/<id>-<slug>`).
-9. (Optional) Model/efort pentru subagentii `codex exec` (implicit: modelul configurat in Codex, cu reasoning effort `max`). ATENTIE: acest efort se aplica DOAR mecanismului `exec`; spawn-ul nativ foloseste runtime-ul sesiunii, deci acolo subagentii mostenesc efortul din `~/.codex/config.toml`, nu valoarea de aici.
-10. (Optional) **Guard dur prin git hooks locale?** (da/nu; implicit NU). Daca da, pipeline-ul instaleaza in fiecare repo hook-uri `pre-commit`/`pre-merge-commit`/`pre-push` care blocheaza HARD commit/push/merge in timpul rularii — vezi sectiunea „Guard optional (git hooks)".
+**Imediat dupa Pasul D, inainte de Intake.**
 
-Scrie `.dev-pipeline/project.md` clar si structurat (sectiuni: Proiect, Repo-uri, Backlog, Branch principal, Comenzi de build si test, Conventii, Guard). Poate fi editat manual oricand si comis in repo ca sa fie partajat de echipa.
+1. **Reluare?** Ruleaza `PS list`. Daca exista o rulare `active` sau `paused` pe acest proiect — sau daca
+   inputul e `resume` — citeste-o cu `PS status --run <id>`, raporteaza utilizatorului unde s-a oprit
+   (etapa, contoare consumate, motivul pauzei) si **continua de acolo**, cu contoarele intacte. Nu reporni
+   de la zero si nu reseta nimic.
 
-**Tot la Pasul P, pregateste infrastructura rularii (la FIECARE rulare, nu doar la prima):**
-1. **Calea absoluta:** calculeaza si retine calea ABSOLUTA a radacinii workspace-ului (directorul de lucru curent) — mai jos ii spunem `<WS>`, iar `<TMP>` = `<WS>/.dev-pipeline/tmp`. In prompturile subagentilor si in fisierele generate folosesti MEREU cai absolute, cu slash-uri normale (`/`) — caile RELATIVE se rup cand un subagent ruleaza cu cwd = un subrepo, nu workspace-ul.
-2. **Directorul temporar:** asigura-te ca exista `<TMP>` si ca NU ajunge in commit: verifica `.gitignore` din fiecare repo si, daca lipseste, adauga linia `/.dev-pipeline/tmp/`. (Restul `.dev-pipeline/` — adica `project.md` — poate fi comis normal.)
-3. **Curata starea reziduala:** goleste `<TMP>` de fisierele ramase din rulari anterioare (`PIPELINE_ACTIVE`, `DONE_GATE`, `DELEGATION_BACKEND`, `missing.md`, `issues.md`, `nits.md`, `test-results.txt`, `role-*.md`, `job-*.md`, `raw-*.md`, `readonly-*.patch` etc.). Un `missing.md` vechi ar face implementer-ul sa creada ca e intr-o reluare care nu exista; un `PIPELINE_ACTIVE`/`DONE_GATE` ramas ar strica starea guard-ului.
-4. **Markerul delegarii:** scrie alegerea facuta la Pasul D in `<TMP>/DELEGATION_BACKEND` (`native` sau `exec`).
-5. **Scrie fisierele de rol:** copiaza cele 5 sabloane din sectiunea „Roluri" (finalul acestui skill) in `<TMP>/role-planner.md`, `role-implementer.md`, `role-reviewer.md`, `role-fixer.md`, `role-verifier.md`, inlocuind PESTE TOT textul `<TMP>` cu calea absoluta reala. Nu modifica altceva in sabloane.
-6. **Guard (doar daca e activat in project.md):** instaleaza/actualizeaza git hook-urile — vezi „Guard optional (git hooks)".
+2. Cauta `.dev-pipeline/project.md` in directorul de lucru curent.
+   - **Exista** → citeste-l; e sursa de adevar pentru tot restul.
+   - **Nu exista** → ruleaza wizardul de mai jos, scrie fisierul, confirma-i utilizatorului ce ai salvat.
 
-> **Oriunde mai jos** apar valori concrete ca „backend", „frontend", „backlog/tasks/", „master" — folosesti de fapt ce spune configul proiectului (din `.dev-pipeline/project.md`), nu presupuneri. Daca un singur repo, „backend" si „frontend" se reduc la acel repo unic.
+   Intrebari de initializare (grupat, nu una cate una):
+   1. O scurta descriere a proiectului.
+   2. Are backend? Ce limbaj/framework.
+   3. Are frontend? Ce framework.
+   4. Cate repo-uri git si care sunt caile lor? Care e backend, care e frontend.
+   5. Unde e backlogul? Structura Backlog.md (`tasks/`, `completed/`) sau alta?
+   6. Branch-ul principal (`main` / `master` / altul). Daca nu stie: „auto".
+   7. Comenzile de **build** si de **test** per repo (sau „fara build" / „fara teste").
+   8. (Optional) Conventia de branch-uri (implicit `ticket/<id>-<slug>`).
+   9. (Optional) Model si efort per rol. Vezi „Politica de modele".
+   10. **Guard dur prin git hooks?** (da/nu; implicit **da**). Vezi „Guard-ul de git".
 
-> **Dupa Pasul P**, vezi sectiunea **Intake**: stabileste daca lucrezi pe un task existent sau pe o cerinta noua (pe care intai o transformi in task si o confirmi cu utilizatorul). Apoi gaseste si citeste fisierul EXACT al taskului CURENT din folderul de taskuri al backlogului. Lucreaza STRICT pe baza acelui fisier — nu confunda cu alt task si nu inventa cerinte.
+   Scrie `project.md` structurat (Proiect, Repo-uri, Backlog, Branch principal, Comenzi de build si test,
+   Conventii, Modele, Guard). Poate fi editat manual si comis in repo.
 
-## Reguli dure (nenegociabile)
+3. **Verifica `.gitignore`** in fiecare repo: daca lipseste, adauga `/.dev-pipeline/tmp/`.
+   (Restul `.dev-pipeline/` — adica `project.md` — poate fi comis normal; scriptul de diff il exclude oricum.)
 
-1. **Fiecare pas de rationament ruleaza ca subagent separat** (plan, implement, review, fix, verify), prin mecanismul ales la Pasul D. NU le executa tu, in contextul tau si nu amesteca mecanismele fara acordul explicit cerut de regula de fallback. Un pas „facut manual" de orchestrator e o incalcare a pipeline-ului.
-2. Bucla **review ↔ fix** ruleaza de MAXIM **3 cicluri** per trecere prin etapa 3. Dupa o reluare catre Implement (etapa 5), bugetul se RESETEAZA: din nou maxim 3 cicluri. Dupa al treilea ciclu, continui mai departe chiar daca raman probleme (le pasezi verifier-ului prin `<TMP>/issues.md` — vezi etapele 3 si 4).
-3. Reluarea catre **implement** dupa o verificare esuata se face de MAXIM **o singura data** pe rularea unui task.
-4. Operatiile **git**, pe **fisiere**, instalarea de **dependinte** si rularea **build/testelor** le faci TU, determinist, cu comenzi explicite — nu le delega vag.
-5. NU faci commit decat la pasul final (Done). NU faci merge in branch-ul principal NICIODATA — pipeline-ul se opreste la Pull Request, care e checkpoint-ul uman. Starea rularii e tinuta in markerele `<TMP>/PIPELINE_ACTIVE` (creat la etapa 0, sters la final) si `<TMP>/DONE_GATE` (existent doar la pasul Done); cu guard-ul git hooks activat, ele blocheaza HARD commit/push/merge inainte de Done. Chiar si FARA guard, respecta regula intocmai.
-6. La inceputul fiecarei etape, afiseaza o linie clara de progres (ex. `=== PLAN (subagent) ===`, `=== REVIEW ciclu 2/3 (subagent) ===`, `=== VERIFY (reluare) ===`).
-7. In **modul prompt direct** (vezi Intake, mod B), NU porni pipeline-ul (branch/plan/implement) inainte ca utilizatorul sa CONFIRME explicit taskul pe care l-ai redactat.
+> **Oriunde mai jos** apar valori concrete („backend", „backlog/tasks/", „master"), folosesti ce spune
+> `project.md`, nu presupuneri. Cu un singur repo, „backend"/„frontend" se reduc la acel repo.
 
-## Cum rulezi un job de subagent
+**Ce NU mai faci la Pasul P** (fata de versiunile 0.7–0.8): nu mai golesti tu `<TMP>` de fisiere reziduale
+si nu mai copiezi sabloanele de rol in `<TMP>` inlocuind `<TMP>` peste tot. Curatarea o face `PS start`,
+in cod. Fisierele de rol traiesc in `<PLUGIN>/agents/` si sunt referite prin cale absoluta din fisa de job,
+deci nu mai exista substitutii de facut si nici ocazia de a rata una.
 
-Pastreaza aceleasi fisiere de intrare si iesire indiferent de mecanism. Diferenta este doar cum pornesti agentul si cum captezi ultimul lui mesaj.
+---
 
-### Contract comun
+## Reguli dure
 
-1. Pune payload-ul mare NUMAI in `<TMP>`, cu cai absolute si slash-uri normale: `task.md`, `plan.md`, `diff.patch`, `criteria.md`, `issues.md`, `nits.md`, `missing.md`, `test-results.txt` si `role-*.md`. Nu pune payload multi-linie in argumente.
-2. Genereaza un `run_id` unic, apoi cate un `call_id` unic, lowercase/cifre/underscore, pentru FIECARE agent si retry (ex. `dp_034_20260711_a1_review_c2`). Nu reutiliza un agent intre roluri.
-3. Inaintea fiecarei delegari, scrie `<TMP>/job-<call_id>.md` cu: calea absoluta a fisierului de rol; `<WS>`; repo-ul tinta absolut (sau workspace-ul pentru plan/review/verify); etapa/ciclul/retry-ul; mecanismul ales; interdictia de commit/push/merge, instalare de dependinte si pornire a altor subagenti; cerinta de a folosi repo-ul tinta drept workdir; contractul ultimului mesaj.
-4. Promptul agentului este o singura propozitie: „Citeste fisierul <TMP>/job-<call_id>.md si executa exclusiv jobul descris acolo."
-5. Normalizeaza ultimul mesaj: planner → `plan.md`; implementer → `implement-summary-<call_id>.md`; reviewer → `review-verdict.md`; fixer → `fix-summary-<call_id>.md`; verifier → `verify-verdict.md`. Folosirea `call_id` evita separatorii invalizi si coliziunile dintre repo-uri cu acelasi basename.
-6. Pentru review/verify, accepta JSON brut sau cel mult un singur fence `json`, apoi parseaza si valideaza schema si enum-urile. La JSON invalid, porneste UN agent/proces nou o singura data, cu `attempt 2` si cerinta explicita de a raspunde numai cu JSON. Daca esueaza din nou, opreste pipeline-ul.
+1. **Fiecare pas de rationament ruleaza ca subagent separat**, prin mecanismul ales la Pasul D. Un pas
+   „facut manual" de tine e o incalcare a pipeline-ului. Rolurile sunt sase: `planner`, `implementer`,
+   `reviewer`, `security`, `fixer`, `verifier`.
+2. **Contoarele nu le tii tu.** Inainte de fiecare ciclu/reluare/adjudecare/escaladare, ceri `PS bump`.
+   Daca intoarce exit 2, bugetul e consumat: treci la pasul urmator prevazut de pipeline.
+3. Operatiile git, pe fisiere, instalarea de dependinte si rularea build/testelor le faci TU, determinist.
+4. **NU faci commit decat la Done. NU faci merge NICIODATA** — pipeline-ul se opreste la Pull Request, care
+   e checkpoint-ul uman. Cu guard-ul instalat, commit/push/merge sunt blocate hard inainte de Done; chiar
+   si fara el, respecta regula intocmai.
+5. **NU rula `git add`, `git add -N`, `git mv` sau `git rm`.** Reteta veche cerea `git add -N .` ca sa
+   apara fisierele noi in `git diff`; nu mai e nevoie, si era o scriere in indexul REAL al utilizatorului.
+   `PD` isi construieste propriul index aruncabil (`GIT_INDEX_FILE`), vede fisierele noi fara sa atinga
+   nimic, si prinde redenumirile prin `--find-renames`. Staging-ul real se face o singura data, la Done.
+   Guard-ul de git NU poate opri un `git add` (vede doar commit/push/merge) — deci aici regula chiar depinde
+   de tine.
+6. La inceputul fiecarei etape, afiseaza o linie de progres (`PS stage` ti-o genereaza).
+7. In **modul prompt direct** (Intake, mod B), nu porni pipeline-ul inainte de confirmarea explicita a taskului.
+8. **A intreba nu e a abandona.** Cand escaladezi, folosesti `PS pause` — rularea ramane in registru, deci
+   guard-ul ramane activ. O inchei (`PS finish`) doar la Done, la esec definitiv, sau cand utilizatorul
+   renunta explicit.
 
-### Mecanismul `native`
+---
 
-1. Apeleaza instrumentul nativ de spawn DIRECT, nu prin shell si nu dintr-un executor de comenzi: `task_name` = `call_id`, `fork_turns` = `"none"` obligatoriu, iar `message` indica `job-<call_id>.md`.
-2. Asteapta finalizarea cu instrumentul nativ de wait, in intervale de maximum 60 de secunde, comunicand progresul utilizatorului. Un timeout inseamna numai ca agentul inca ruleaza: continua sa astepti si NU porni un duplicat. Scrie TU mesajul final livrat orchestratorului in `<TMP>/raw-<call_id>.md` si apoi in output-ul normalizat. Aceasta regula de asteptare se aplica EXCLUSIV unui agent deja pornit; NU o aplica operatiilor proprii ale orchestratorului (snapshot de guard, build, teste), unde un timp lung nu e progres, ci simptom — acolo respecta bugetele explicite.
-3. Pentru implement/fix multi-repo poti porni in paralel cate un agent pe repo-uri fizic distincte, in limita sloturilor disponibile. Nu porni doi writeri pe acelasi repo; foloseste job-uri si output-uri distincte si asteapta-i pe toti inainte de build/test.
-4. Interzice explicit fiecarui agent nativ sa porneasca alti subagenti. Daca agentul esueaza dupa ce a pornit, nu relansa orbeste rolul prin `codex exec`.
+## Cum pornesti un subagent
 
-### Mutation guard pentru joburile native read-only
+### 1. Fisa de job — obligatorie, generata mecanic
 
-API-ul nativ curent poate sa nu ofere `sandbox` sau `cwd` per copil. Pentru planner/reviewer/verifier, read-only este o regula stricta de rol plus un guard detectiv, nu o granita de securitate.
+Nu scrii tu fisa de job. O ceri:
 
-Guard-ul se sprijina in primul rand pe **git**, care vede deja instantaneu orice modificare de fisier tracked sau untracked. Hash-uirea manuala acopera numai ce git NU vede. Guard-ul trebuie sa fie IEFTIN: un snapshot corect configurat dureaza secunde, nu minute.
+```bash
+PS job --run <id> --role <rol> --call-id <call_id> [--repo <nume>] \
+       --backend native|exec --stage <etapa> [--cycle N] [--attempt N] [--mode <mod>] \
+       --reads task.md --reads plan.md \
+       --build "<cmd>" --test "<cmd>"
+```
 
-1. Creeaza `<GUARD>` intr-un director temporar al sistemului, unic pentru `run_id` si aflat in afara `<WS>` si a tuturor repo-urilor configurate. Nu comunica agentului aceasta cale.
-2. Inainte de spawn, salveaza in `<GUARD>/before-<call_id>.json`:
-   - **Starea git**, pentru FIECARE repo din `project.md`: HEAD, ref-ul curent, checksum-ul indexului si `git status --porcelain=v2 --untracked-files=all`. Asta acopera integral fisierele tracked si untracked din repo-uri — nu le mai hash-ui separat.
-   - **Un manifest RESTRANS** `cale relativa + tip + dimensiune + SHA-256`, DOAR pentru: folderul de backlog si inputurile semantice din `<TMP>` (`task.md`, `plan.md`, `criteria.md`, `diff.patch`, `issues.md`, `nits.md`, `missing.md`, `role-*.md`). Nimic altceva. Manifestul are ordinul de marime al sutelor de fisiere, nu al sutelor de mii.
-3. **Exclude MEREU** din manifest, chiar daca se afla in `<WS>`: orice cale ignorata de git (`git check-ignore`), directoarele `.git`, `node_modules`, `.angular`, `dist`, `build`, `out`, `target`, `.gradle`, `.venv`, `__pycache__`, `.next`, `.nuxt`, `coverage`, `.cache`, `.turbo`, `.pytest_cache`, artefactele guard-ului, precum si fisierele de lucru pe care le scrii TU intre snapshot-uri (`raw-*.md`, `job-*.md`, `test-results.txt`, `implement-summary-*.md`, `fix-summary-*.md`, `review-verdict.md`, `verify-verdict.md`, markerele `PIPELINE_ACTIVE` / `DONE_GATE` / `DELEGATION_BACKEND`). Un fisier ignorat de git nu face parte din livrabil, iar un cache de build se modifica singur si ar produce doar false positives. Pe Windows, manifestul restrans evita si cazul cailor peste MAX_PATH (260 de caractere), practic garantat prezente in `node_modules`. Nu urma symlink-uri/junction-uri in afara radacinilor; inregistreaza legatura insasi.
-4. **Buget dur:** daca un snapshot depaseste 60 de secunde, NU este o asteptare legitima — este o eroare de configurare (aproape mereu: `<WS>` e un folder umbrela cu dependinte, sau excluderile de la punctul 3 nu s-au aplicat). Opreste-l, spune utilizatorului cate fisiere ai enumerat si ce ar trebui exclus, si NU il relua identic. Nu narezi progresul snapshot-ului la interval — regula de raportare la 60 de secunde e pentru asteptarea AGENTULUI, nu pentru guard. Daca implementezi snapshot-ul ca script, nu-l lasa sa moara la primul fisier necitibil: raporteaza calea si trateaz-o ca eroare de configurare.
-5. Dupa finalizarea agentului, regenereaza exact aceeasi stare in `<GUARD>/after-<call_id>.json` INAINTE sa scrii `raw-<call_id>.md`, sa normalizezi raspunsul sau sa accepti output-ul.
-6. Daca snapshot-urile difera, nu accepta verdictul, scrie delta in `<GUARD>/mutation-<call_id>.md`, opreste pipeline-ul, pastreaza modificarile si artefactele pentru inspectie si cere directie; NU face revert automat.
-7. Daca snapshot-ul nu poate fi produs sau comparat (eroare de citire, cale prea lunga, buget depasit), NU porni jobul nativ read-only. Daca niciun agent nativ nu a primit inca un id, aplica fallback-ul din „Fallback sigur" — poti cere acordul utilizatorului pentru comutarea GLOBALA pe `exec`, in aceeasi rulare. Daca un agent nativ a pornit deja, opreste rularea si explica de ce e nevoie de o rulare noua cu `exec` pentru sandbox tehnic.
-8. Daca snapshot-urile sunt identice, poti sterge artefactele acelui call dupa ce output-ul a fost acceptat. Guard-ul poate detecta schimbari, dar nu atribuie autorul si nu este tamper-proof.
+Comanda scrie `<TMP>/job-<call_id>.md` si iti raspunde cu JSON care contine, calculat **din rol**, nu ales
+de tine:
 
-### Mecanismul `exec`
+- `sandbox` — `read-only` pentru planner/reviewer/security/verifier, `workspace-write` pentru
+  implementer/fixer;
+- `cwd` — radacina repo-ului tinta pentru writeri, workspace-ul pentru rolurile read-only;
+- `roleFile` — fisierul de rol din plugin;
+- `writes` — numele EXACTE ale fisierelor pe care le scrie agentul (`plan-disputes-<repo>.json`,
+  `resolutions-<repo>.json` la multi-repo);
+- `normalizedOutput` — unde ajunge mesajul lui final;
+- `execCommand` — linia `codex exec` gata formata.
 
-1. Ruleaza procesul cu sandbox-ul rolului si cu job-ul comun:
-   `codex exec --sandbox <mod> --skip-git-repo-check --config model_reasoning_effort="max" --output-last-message "<TMP>/raw-<call_id>.md" "Citeste fisierul <TMP>/job-<call_id>.md si executa exclusiv jobul descris acolo."`
-   - `<mod>` = **`read-only`** pentru **plan / review / verify**; **`workspace-write`** pentru **implement / fix**.
-   - **cwd:** pentru **implement/fix**, radacina repo-ului in care se scrie (cate un subagent per repo cu schimbari); pentru **plan/review/verify**, radacina workspace-ului `<WS>` (sandbox-ul read-only poate citi de oriunde, iar in multi-repo acesti pasi au nevoie de vedere peste toate repo-urile).
-   - **Modelul:** implicit cel configurat in Codex; omite `--model`. Daca `project.md` fixeaza model/efort, foloseste-le. Efortul implicit este `max` (cel mai ridicat nivel general disponibil). Daca modelul nu suporta `max`, coboara O SINGURA TREAPTA pe scara `max` → `xhigh` → fara configurarea efortului, cate o reluare per treapta, si noteaza in raport ce nivel a fost acceptat.
-   - **Dependinte/retea:** dependintele le instaleaza numai orchestratorul. Subagentii nu instaleaza pachete si nu folosesc reteaua, indiferent de mecanism.
-2. Rezultatul brut aterizeaza in `raw-<call_id>.md`; orchestratorul il valideaza si il copiaza in output-ul normalizat din contractul comun.
+`call_id` trebuie sa fie unic per agent **si per retry**, doar litere mici/cifre/underscore, si **sa contina
+rolul** (ex. `dp_034_a1_review_c2`). Comanda refuza altceva. Rolul din `call_id` e ce-ti permite mai tarziu
+sa legi o captura de un agent fara sa te bazezi pe ordinea pornirii.
 
-### Fallback sigur
+> **De ce fisa si nu un prompt scris de mana.** Cele trei lucruri pe care un agent le rateaza cel mai des
+> sunt calea absoluta a lui TMP, directorul din care se ruleaza build/test, si comanda verbatim. „Nu exista
+> Node in mediu" e aproape mereu cwd gresit. Fisa le pune pe toate trei, de fiecare data, fara sa depinda
+> de memoria nimanui. La multi-repo, fiecare writer primeste **propria** fisa, cu `--repo`-ul lui: o fisa
+> refolosita i-ar da repo-ului `web` directorul de build al lui `api`.
+
+Promptul agentului este o singura propozitie: „Citeste fisierul `<TMP>/job-<call_id>.md` si executa exclusiv
+jobul descris acolo."
+
+### 2. Mecanismul `exec`
+
+Ruleaza `execCommand` ca atare. Contine deja `--sandbox`, `--cd`, `--output-last-message`, si — unde e
+cazul — `--add-dir <TMP>` si `--output-schema`.
+
+> **De ce `--add-dir`.** Writerii au de scris in TMP (`plan-disputes-*.json`, `resolutions-*.json`), iar TMP
+> e in AFARA repo-ului lor. Cu `workspace-write` si `--cd <repo>`, sandbox-ul ar refuza acele scrieri —
+> disputele si rezolutiile ar disparea tacut, iar tu ai citi absenta lor drept „writerul n-a avut nimic de
+> spus". Cu `--add-dir`, TMP devine scriibil fara sa deschizi restul workspace-ului.
+
+> **De ce `--output-schema`.** Forma verdictelor JSON (chei, tipuri, enum-uri) e impusa STRUCTURAL de CLI,
+> nu ceruta politicos in prompt. E o parghie pe care varianta Claude Code nu o are: acolo un verdict prost
+> formatat se prinde abia la `PJ parse` si costa o repornire. `PJ parse` ramane obligatoriu si aici, dar
+> pentru ce schema NU poate acoperi: prefixele de ID pe ciclu, coerenta lui `unachievable` cu `missing`,
+> completitudinea fata de `--expect-ids`. Alea sunt reguli ale pipeline-ului, nu ale JSON-ului.
+
+Modelul si efortul vin din `PS models`. Efortul implicit e `max`. Daca modelul nu suporta `max`, coboara
+**o singura treapta** pe scara `max` → `xhigh` → fara configurarea efortului, cate o reluare per treapta,
+si noteaza in raport ce nivel a fost acceptat.
+
+**Dependintele le instaleaza numai orchestratorul.** Subagentii nu instaleaza pachete si nu folosesc reteaua.
+
+### 3. Mecanismul `native`
+
+1. Apeleaza instrumentul nativ de spawn DIRECT, nu prin shell: `task_name` = `call_id`, `fork_turns` =
+   `"none"` obligatoriu, iar `message` indica fisa de job.
+2. Asteapta finalizarea cu instrumentul nativ de wait, in intervale de maximum 60 de secunde, comunicand
+   progresul utilizatorului. Un timeout inseamna numai ca agentul inca ruleaza: continua sa astepti si NU
+   porni un duplicat. Regula se aplica EXCLUSIV asteptarii unui agent deja pornit; nu operatiilor tale
+   (snapshot de guard, build, teste), unde un timp lung nu e progres, ci simptom.
+3. Scrie TU mesajul final in `<TMP>/raw-<call_id>.md`, apoi in output-ul normalizat.
+4. Pentru implement/fix multi-repo poti porni in paralel cate un agent pe repo-uri fizic distincte. Nu
+   porni doi writeri pe acelasi repo.
+5. Interzice explicit fiecarui agent nativ sa porneasca alti subagenti. Daca un agent esueaza dupa ce a
+   pornit, nu relansa orbeste rolul prin `codex exec`.
+
+### 4. Mutation guard — doar pentru rolurile read-only in modul `native`
+
+In `exec`, sandbox-ul chiar opreste scrierile si guard-ul nu e necesar. In `native` nu exista sandbox per
+copil, deci read-only e o regula de rol pe care o verifici dupa fapt:
+
+```bash
+PS guard snapshot --run <id> --call-id <call_id> --phase before --backlog "<folderul de backlog>"
+# ... porneste agentul si asteapta-l ...
+PS guard snapshot --run <id> --call-id <call_id> --phase after --backlog "<folderul de backlog>"
+PS guard compare  --run <id> --call-id <call_id>      # exit 2 = mutatie
+```
+
+**Snapshot-ul „after" se ia INAINTE sa normalizezi sau sa accepti raspunsul.** La exit 2: nu accepta
+verdictul, opreste pipeline-ul, pastreaza modificarile si raportul de mutatie pentru inspectie, si cere
+directie. **NU face revert automat.**
+
+Ce acopera: starea git a fiecarui repo (HEAD, branch, `git status --porcelain` — deci tot ce e tracked si
+untracked, respectand `.gitignore`), folderul de backlog, si inputurile semantice din TMP (`task.md`,
+`plan.md`, `criteria.md`, `diff.patch`, `issues.json`, `security.json`, `resolutions*.json`,
+`plan-disputes*.json`, `missing.md`, `baseline-tests.txt`, `test-results.txt`). Fisierele TALE de lucru
+(`raw-*`, `job-*`, rezumate, verdicte normalizate) nu sunt urmarite: se schimba legitim intre snapshot-uri.
+
+> **De ce nu mai are lista de excluderi si buget de timp.** Versiunea anterioara enumera recursiv
+> workspace-ul si avea nevoie de o lista de excluderi (`node_modules`, `dist`, `.venv`, cache-uri) si de un
+> buget de 60 de secunde, fiindca altfel se ineca. Guard-ul de acum nu enumera nimic recursiv in afara de
+> folderul de backlog: pentru repo-uri intreaba git-ul, care stie deja ce e ignorat. Odata cu enumerarea au
+> disparut si lista de excluderi, si bugetul, si cazul MAX_PATH pe Windows, si falsele pozitive din
+> cache-urile care se modifica singure. Un snapshot dureaza acum sub o secunda pe un proiect obisnuit.
+
+Guard-ul **detecteaza**, nu previne, si nu atribuie autorul. Daca nu poate produce snapshot-ul inaintea
+primului spawn, aplica „Fallback sigur".
+
+### 5. Capteaza si valideaza rezultatul
+
+Fiecare call isi are propriul `raw-<call_id>.md` — nu exista alias comun pe care al doilea agent sa-l
+suprascrie. `PS captures --run <id>` iti listeaza capturile cu rolul citit din `call_id`.
+
+- **planner** (mod plan / amendare) → text; il salvezi in `<TMP>/plan.md`.
+- **implementer / fixer** → proza; verifici separat fisierele `plan-disputes*.json` / `resolutions*.json`.
+- **reviewer / security / verifier / planner in mod JSON** → treci prin `PJ parse`:
+  ```bash
+  PJ parse --role reviewer --in <TMP>/raw-<call_id>.md --out <TMP>/issues.json --cycle <N> --prefix R
+  ```
+  `PJ` despacheteaza fence-urile, ignora exemplele citate si valideaza schema.
+  **O problema de formatare NU e niciodata un esec de pipeline:** exit 3 sau 4 → reia agentul o singura
+  data cu eroarea atasata, cu `--attempt 2`; a doua oara → escaladeaza.
+
+### 6. Fallback sigur
 
 - Nu schimba mecanismul automat si nu amesteca backend-uri in aceeasi rulare.
-- Trecerea la `exec` este permisa numai cat timp niciun agent nativ nu a pornit: fie PRIMUL spawn nativ esueaza inainte sa returneze un id, fie mutation guard-ul nu poate produce snapshot-ul inaintea primului spawn. Cere acordul utilizatorului pentru inlocuirea GLOBALA, apoi actualizeaza `<TMP>/DELEGATION_BACKEND`; toate rolurile vor folosi `exec`.
-- Daca orice apel nativ a returnat deja un id, asteapta agentul pana devine terminal. La esec, verifica mutation guard-ul pentru rolurile read-only sau salveaza statusul si diff-ul pentru writeri, apoi opreste rularea fara sa pornesti `exec`.
-- Daca utilizatorul doreste ulterior `exec`, incepe o rulare noua, care cere din nou alegerea la Pasul D si continua explicit din starea inspectata; nu o prezenta ca retry al aceleiasi rulari.
-- Daca exista mutatii neasteptate sau nu poti stabili daca writerul mai ruleaza, opreste-te. Nu porni un al doilea agent peste el.
+- Trecerea la `exec` e permisa numai cat timp niciun agent nativ nu a pornit.
+- Daca orice apel nativ a returnat deja un id, asteapta agentul pana devine terminal. La esec, verifica
+  mutation guard-ul pentru rolurile read-only sau salveaza statusul si diff-ul pentru writeri, apoi opreste
+  rularea fara sa pornesti `exec`.
+- Daca exista mutatii neasteptate sau nu poti stabili daca writerul mai ruleaza, opreste-te. Nu porni un al
+  doilea agent peste el.
 
-> Tu pastrezi planul si verdictele numai ca sa le persisti si sa conduci limitele buclelor. MUNCA de rationament o fac subagentii separati, niciodata orchestratorul.
+---
 
-## Guard optional (git hooks)
+## Guard-ul de git
 
-Daca project.md are guard-ul ACTIVAT, la Pasul P instalezi in FIECARE repo, in `.git/hooks/`, trei hook-uri: `pre-commit`, `pre-push` (acelasi continut) si `pre-merge-commit`. Ele fac enforcement HARD al invariantelor DOAR cat timp pipeline-ul ruleaza (exista `PIPELINE_ACTIVE`) si sunt inerte in rest — commit-urile normale ale utilizatorului nu sunt atinse.
+Pe Codex nu exista hook-uri de tip PreToolUse: nu ai unde inspecta comanda inainte sa ruleze. Singurul loc
+real de enforcement e git-ul insusi.
 
-Reguli de instalare:
-- In sabloane, inlocuieste `<WS>` cu calea absoluta reala a workspace-ului, cu slash-uri normale (`/`), NU backslash.
-- Daca exista DEJA un hook cu acelasi nume care NU contine linia-marcaj `# dev-pipeline guard`, NU-l suprascrie: avertizeaza utilizatorul (probabil husky sau alt tool de hooks) si sari instalarea in acel repo.
-- Pe sisteme non-Windows, fa fisierele executabile (`chmod +x`); pe Windows nu e necesar.
-- Dezinstalare: sterge din `.git/hooks/` fisierele care contin linia-marcaj.
-- Limite cunoscute: `gh pr merge` nu poate fi blocat local (se decide pe server), iar `--no-verify` ocoleste hook-urile — guard-ul e anti-greseala, nu anti-sabotaj.
-
-Sablon `pre-commit` si `pre-push`:
-
-```sh
-#!/bin/sh
-# dev-pipeline guard — generat automat; sterge acest fisier ca sa dezinstalezi guard-ul
-T="<WS>/.dev-pipeline/tmp"
-[ -f "$T/PIPELINE_ACTIVE" ] || exit 0
-[ -f "$T/DONE_GATE" ] && exit 0
-echo "[dev-pipeline] commit/push blocat: pipeline-ul e in curs, iar pasul Done nu a fost atins. Commit-ul si push-ul le face DOAR orchestratorul, la Done." >&2
-exit 1
+```bash
+PS hooks install --run <id>      # la etapa 0, dupa PS start
+PS hooks status  --run <id>
+PS hooks uninstall --run <id>
 ```
 
-Sablon `pre-merge-commit`:
+Instaleaza in fiecare repo `pre-commit`, `pre-push` si `pre-merge-commit`. Ele consulta **registrul de
+rulari**, nu un fisier-marker:
 
-```sh
-#!/bin/sh
-# dev-pipeline guard — generat automat; sterge acest fisier ca sa dezinstalezi guard-ul
-T="<WS>/.dev-pipeline/tmp"
-[ -f "$T/PIPELINE_ACTIVE" ] || exit 0
-echo "[dev-pipeline] git merge este interzis in timpul pipeline-ului: fluxul se opreste la Pull Request; merge-ul il face omul." >&2
-exit 1
-```
+- fara o rulare activa pe repo, hook-ul e **complet inert** — commit-urile normale ale utilizatorului nu
+  sunt atinse;
+- cu o rulare activa si poarta inchisa, commit-ul si push-ul sunt **blocate**;
+- poarta e legata de **branch-ul si repo-urile rularii** si **expira in 10 minute**: deschisa pentru
+  `ticket/50-x`, nu autorizeaza un commit pe `main`;
+- push-ul e permis doar catre branch-ul rularii — nu catre `main`, nu tag-uri;
+- **merge-ul e blocat mereu**, inclusiv incercarea de a-l finaliza prin `git commit` dupa ce
+  `pre-merge-commit` l-a refuzat (git lasa merge-ul in curs si te invita sa comiti — asta era usa din dos).
 
-## Intake — ce primesti la intrare (PRIMUL pas dupa Pasul P)
+Un hook **strain** (husky, lefthook) NU e suprascris: comanda il sare si te avertizeaza. In acel repo
+guard-ul nu e activ, iar regula ramane doar o instructiune — **spune-i asta utilizatorului**.
 
-Inputul tau poate fi de DOUA feluri. Identifica intai care e:
+**Limite cunoscute, spuse pe fata:** `--no-verify` ocoleste orice hook; `gh pr merge` se decide pe server;
+iar comenzile care nu trec prin git (`gh repo delete`, editarea unui fisier de config, `git add`) nu sunt
+vazute deloc. E anti-greseala, nu anti-sabotaj.
 
-**Mod A — task EXISTENT.** Inputul indica un id de task din backlog (ex. `task-50`, `TASK-50`, „implementeaza task-50", „ruleaza pentru task-50").
-→ Gaseste fisierul taskului in `backlog/tasks/`: numele incepe cu id-ul URMAT de un separator (spatiu, cratima sau punct — ex. `task-5 - Titlu.md`), ca sa nu confunzi `task-5` cu `task-50`. Apoi treci DIRECT la etapa 0 (Branch). Nu intrebi nimic si nu creezi nimic — taskul exista deja si e considerat aprobat.
+> **Diferenta fata de varianta Claude Code:** acolo, un hook `PreToolUse` vede comanda inainte sa ruleze,
+> deci poate refuza si `git checkout main`, si `gh pr close`, si `git config core.hooksPath`, si scrierile
+> in fisierele pluginului. Aici nu. Cand cineva compara cele doua, asta e adevarul: pe Codex acoperirea
+> guard-ului e mai ingusta, si nu se pretinde altceva.
 
-**Mod B — prompt DIRECT (cerinta noua).** Inputul e o descriere de functionalitate, fara id (ex. „fa o pagina noua care...", „adauga un endpoint care...", „repara comportamentul X").
-→ Intai CREEZI un task, ceri confirmarea, si abia apoi pornesti pipeline-ul:
-  1. **Redacteaza** un task complet, pe structura folosita in acest proiect. Ca sa respecti formatul EXACT, deschide intai un task existent din `backlog/tasks/` (sau din `completed/`) si foloseste-l ca SABLON (front matter, sectiuni, stil, conventii). **Daca nu exista niciun task** de la care sa copiezi formatul, foloseste structura standard Backlog.md: un front matter cu `id`, `title`, `status: To Do`, `assignee`, `labels`, `created_date`, urmat de sectiunile `## Description`, `## Acceptance Criteria` (lista de bife `- [ ]`) si, optional, `## Implementation Notes`. Indiferent de sursa formatului, taskul nou trebuie sa contina cel putin: un **titlu** clar si concis, o **descriere** detaliata a cerintei (context + ce trebuie facut), si **acceptance criteria** verificabile — conditii concrete, observabile, care definesc cand taskul e „gata". Adauga scope/note de implementare daca ajuta la claritate.
-  2. **Salveaza-l** in backlog, in aceasta ordine de preferinta:
-     - **a) Incearca intai CLI-ul Backlog.md** (pachetul npm se numeste `backlog.md`; binarul, `backlog`). Verifica daca e disponibil incercand AMBELE forme: `backlog --version` si `npx --no-install backlog --version` (instalat global, respectiv doar local in proiect). Foloseste OBLIGATORIU `--no-install` la npx: un `npx backlog` simplu ar descarca si executa ad-hoc pachetul npm strain numit `backlog`, care NU e Backlog.md. Daca raspunde oricare forma, foloseste-o (`backlog task create ...` sau `npx --no-install backlog task create ...`; vezi optiunile cu `... task create --help`) — atribuie automat id-ul corect si respecta formatul.
-     - **b) Daca NICIUNA dintre forme nu merge (nici `backlog`, nici `npx --no-install backlog`), PROPUNE utilizatorului instalarea lui** (e tool-ul care gestioneaza structura backlog-ului, deci e calea curata). Intreaba-l daca vrea sa-l instaleze. Daca accepta, instaleaza pachetul CORECT: `npm i -g backlog.md` (NU `npm i -g backlog` — acela e alt pachet), apoi creeaza taskul cu CLI-ul (varianta a).
-     - **c) Doar daca utilizatorul NU vrea sa instaleze `backlog`**, creeaza manual fisierul in `backlog/tasks/`, cu URMATORUL id liber (cel mai mare id existent + 1, cautand in `tasks/`, `completed/` si `archive/`), si cu numele in conventia proiectului.
-  3. **OPRESTE-TE si cere confirmare.** Arata-i utilizatorului taskul redactat (titlu, descriere, acceptance criteria) si intreaba-l explicit daca e ok asa sau vrea modificari. NU continua mai departe in acest punct.
-  4. **Asteapta raspunsul:**
-     - Daca cere schimbari → ajusteaza taskul, salveaza-l din nou, si intreaba iar.
-     - Daca confirma (ok / da / „mergi mai departe") → treci la etapa 0 (Branch), folosind taskul nou creat drept taskul curent al pipeline-ului.
+---
 
-> Dupa Intake, in ambele moduri exista un fisier de task in `backlog/tasks/` care devine „taskul curent". Etapele 0–6 de mai jos opereaza identic pe el.
+## Intake
+
+**Mod A — task EXISTENT.** Inputul indica un id (`task-50`, „implementeaza task-50").
+→ Gaseste fisierul in `backlog/tasks/`: numele incepe cu id-ul **urmat de un separator** (spatiu, cratima
+sau punct), ca sa nu confunzi `task-5` cu `task-50`. Treci direct la etapa 0.
+
+**Mod B — prompt DIRECT.** Inputul e o cerinta fara id.
+
+1. **Redacteaza** un task complet, pe structura proiectului. Deschide intai un task existent din
+   `backlog/tasks/` (sau `completed/`) si foloseste-l ca SABLON. Daca nu exista niciunul, foloseste
+   structura Backlog.md: front matter (`id`, `title`, `status: To Do`, `assignee`, `labels`, `created_date`),
+   apoi `## Description`, `## Acceptance Criteria` (bife `- [ ]`), optional `## Implementation Notes`.
+   Taskul **trebuie** sa aiba titlu clar, descriere detaliata, si **acceptance criteria verificabile** —
+   conditii concrete, observabile. Fara ele, etapa 0 se opreste.
+
+2. **Salveaza-l.** Nu ghici daca CLI-ul merge — **intreaba sonda**:
+   ```bash
+   PS backlog-probe --root "<radacina proiectului>"
+   ```
+   Ea raspunde la intrebarea care conteaza (*pot crea un task AICI?*), nu doar la „exista binarul?".
+   Urmeaza `recommendation`:
+
+   | `recommendation` | Ce faci |
+   | --- | --- |
+   | `use-cli` | `backlog task create "<titlu>" --description "<text>" --ac "<criteriu>" --ac "<criteriu>" …` (un `--ac` per criteriu). Id-ul si formatul le pune CLI-ul |
+   | `ask-before-init` | CLI-ul exista dar proiectul nu e initializat. **INTREABA utilizatorul** inainte de orice: `backlog init` scrie config si poate restructura backlogul lui. Daca accepta → `backlog init --defaults` (**fara `--defaults` comanda deschide un TUI si atarna**), apoi `task create`. Daca refuza → creeaza fisierul manual |
+   | `propose-install` | **Propune** `npm i -g backlog.md` (NU `npm i -g backlog` — alt pachet). Daca refuza → manual |
+
+   **Manual** inseamna: fisier in `backlog/tasks/`, cu urmatorul id liber (cel mai mare din `tasks/`,
+   `completed/` si `archive/`, + 1), in conventia de denumire a proiectului. Nu e o degradare.
+
+   > De ce o sonda si nu doua comenzi de verificat: `backlog --version` raspunde `1.47.0` si intr-un
+   > proiect unde `task create` esueaza imediat. Mai rau, `backlog task list` **iese cu cod 0** chiar
+   > si neinitializat — semnalul e doar in text. Sonda le acopera pe amandoua.
+
+3. **OPRESTE-TE si cere confirmare.** Arata titlul, descrierea si criteriile. Nu continua.
+4. Daca cere schimbari → ajusteaza si intreaba iar. Daca confirma → etapa 0.
+5. **Daca renunta** → sterge fisierul de task pe care tocmai l-ai creat (sau, daca a fost creat cu CLI-ul
+   si are deja un id alocat, muta-l in `backlog/archive/`). Un task pe care nimeni nu l-a cerut, ramas in
+   backlog, va fi luat drept lucru real de urmatorul care se uita acolo.
+
+---
 
 ## Etape
 
-### 0. Branch (determinist — orchestratorul)
-- Gaseste fisierul taskului in `backlog/tasks/` (id-ul urmat de separator — vezi Intake, mod A).
-- **Verifica working tree curat:** in FIECARE repo al proiectului, `git status --porcelain`. Daca apare ceva in afara de `.dev-pipeline/`, OPRESTE-TE si intreaba utilizatorul cum procedezi (stash? commit separat facut de el? renunta?). NU face checkout peste modificari straine — la Done, `git add -A` le-ar baga in commit si ar ajunge in PR schimbari fara legatura cu taskul. Exceptie: daca esti DEJA pe branch-ul `ticket/<id>-<slug>` al acestui task si modificarile ii apartin clar (reiei o rulare intrerupta), continua pe el fara checkout/pull pe principal.
-- **Activeaza starea de rulare:** creeaza fisierul (gol) `<TMP>/PIPELINE_ACTIVE`. (Cu guard-ul git hooks instalat, asta activeaza blocajele hard; fara guard, ramane markerul de stare al rularii.) Il stergi la finalul rularii (Done sau Flag/esuat) — iar daca abandonezi rularea din ORICE motiv (eroare fatala, utilizatorul renunta), sterge-l inainte sa te opresti.
-- Deriva un slug scurt din titlul taskului: litere/cifre/cratime, fara diacritice, max ~6 cuvinte.
-- Detecteaza branch-ul principal (`master` sau `main`). In FIECARE repo al proiectului (din project.md), in ordine: `git checkout <principal>`, `git pull --ff-only` (daca repo-ul are remote; altfel sari pull-ul), apoi creeaza si comuta pe `ticket/<id>-<slug>` (ACELASI nume in toate). Daca branch-ul exista deja, doar comuta pe el (nu-l recrea, nu pierde ce e pe el).
-- Scrie `<TMP>/task.md` = continutul integral al fisierului taskului (il vor citi subagentii). Extrage acceptance criteria in `<TMP>/criteria.md`.
+### 0. Branch, rulare, masuratori de referinta
 
-### 1. Plan (subagent read-only)
-- `=== PLAN (subagent) ===`
-- Creeaza jobul planner cu mod `read-only`, tinta/cwd `<WS>`, rol `<TMP>/role-planner.md` si output `<TMP>/plan.md`; ruleaza-l prin mecanismul din `<TMP>/DELEGATION_BACKEND`, conform sectiunii „Cum rulezi un job de subagent". In modul nativ aplica mutation guard. NU se modifica cod in aceasta etapa.
-- **Dependinte noi:** daca planul contine sectiunea „Dependinte noi", instaleaza-le TU acum, determinist, in repo-urile indicate (subagentii NU au acces la retea). Daca o instalare esueaza, opreste-te si intreaba utilizatorul.
+`PS stage --name branch`
 
-### 2. Implement (subagent workspace-write)
-- `=== IMPLEMENT (subagent) ===`
-- Asigura-te ca exista `<TMP>/task.md` si `<TMP>/plan.md` (la reluare, si `<TMP>/missing.md`).
-- Creeaza cate un job implementer cu mod `workspace-write` pentru fiecare repo in care se scrie, tinta/cwd = radacina absoluta a repo-ului, rol `<TMP>/role-implementer.md` si output distinct `<TMP>/implement-summary-<call_id>.md`; ruleaza joburile prin mecanismul ales.
-- (La reluare dupa verify — vezi etapa 5 — `<TMP>/missing.md` contine EXACT ce a lipsit; subagentul completeaza fix acele lipsuri.)
-- Daca rezumatul implementer-ului raporteaza o dependenta lipsa, instaleaz-o TU si reporneste implement-ul O SINGURA DATA.
-- **Dupa ce implementer-ul termina (prima data sau la reluare):** ruleaza TU build-ul si testele configurate in project.md, in repo-urile modificate, si scrie output-ul in `<TMP>/test-results.txt`. Nu decizi tu pe baza lui — il primeste reviewer-ul (etapa 3), care trateaza build spart / test picat ca `blocker`. Asa prinzi erorile de compilare din primul ciclu de review, nu tocmai la verify.
+1. **Working tree curat.** In fiecare repo, `git status --porcelain`. Daca apare ceva in afara de
+   `.dev-pipeline/`, sau **HEAD detasat**, sau **submodule murdare** — OPRESTE-TE si intreaba utilizatorul
+   cum procedeaza (stash? commit separat? renunta?). NU face checkout peste modificari straine: la Done,
+   `git add -A` le-ar baga in commit si ar ajunge in PR schimbari fara legatura cu taskul.
+   *Exceptie:* daca esti deja pe branch-ul `ticket/<id>-<slug>` al acestui task si modificarile ii apartin
+   clar (reiei o rulare intrerupta), continua pe el fara checkout/pull.
 
-### 3. Review ↔ Fix (bucla, maxim 3 cicluri per trecere)
-Repeta urmatoarea secventa de la 1 pana la cel mult 3 ori. (Daca ai revenit aici dupa o reluare de la verify, bugetul e NOU: din nou maxim 3 cicluri.)
-- `=== REVIEW ciclu N/3 (subagent) ===`
-- **Genereaza diff-ul:** in FIECARE repo modificat ruleaza intai `git add -N .` (inregistreaza fisierele NOI ca intent-to-add — fara asta, untracked-urile NU apar deloc in `git diff` si reviewer-ul nu le-ar vedea; respecta `.gitignore`), apoi `git diff`; concateneaza rezultatele in `<TMP>/diff.patch`, cu antet de repo daca sunt mai multe. Asigura-te ca `<TMP>/criteria.md` e la zi.
-- **Review:** creeaza jobul reviewer cu mod `read-only`, tinta/cwd `<WS>`, rol `<TMP>/role-reviewer.md` si output `<TMP>/review-verdict.md`; ruleaza-l prin mecanismul ales, aplica mutation guard in modul nativ si extrage JSON-ul validat.
-- Daca numarul de probleme cu severitate `blocker` SAU `major` este **0** → iesi din bucla (codul e considerat curat).
-- Altfel **Fix:** scrie problemele in `<TMP>/issues.md`, apoi creeaza cate un job fixer cu mod `workspace-write` pentru fiecare repo vizat, tinta/cwd = radacina absoluta a repo-ului, rol `<TMP>/role-fixer.md` si output distinct `<TMP>/fix-summary-<call_id>.md`; ruleaza joburile prin mecanismul ales. Dupa fix, ruleaza din nou build/testele in repo-urile modificate si actualizeaza `<TMP>/test-results.txt`. Apoi reia Review (ciclu nou).
-- Dupa al 3-lea ciclu, OPRESTE bucla chiar daca mai sunt `blocker`/`major` ramase — treci la verify, care decide pe criteriile reale.
-- **La iesirea din bucla (oricare varianta):** (a) scrie in `<TMP>/nits.md` nit-urile ramase neadresate din ultimul review (sau sterge fisierul daca nu exista niciunul) — le vei include la Done in descrierea PR-ului; (b) daca au ramas probleme `blocker`/`major` dupa al 3-lea ciclu, rescrie `<TMP>/issues.md` DOAR cu problemele ramase (le va citi verifier-ul); altfel STERGE `<TMP>/issues.md`, ca sa nu-i ajunga verifier-ului probleme vechi, deja rezolvate.
+2. **Branch.** Deriva un slug din titlu (litere/cifre/cratime, fara diacritice, max ~6 cuvinte). Detecteaza
+   branch-ul principal. In FIECARE repo, in ordine: `git checkout <principal>`, `git pull --ff-only`
+   (daca are remote), apoi creeaza/comuta pe `ticket/<id>-<slug>` — ACELASI nume in toate.
+
+3. **Porneste rularea** (asta activeaza guard-ul si curata starea reziduala):
+   ```bash
+   PS start --root "<radacina>" --repos backend=<cale> --repos frontend=<cale> \
+            --task <id> --branch "ticket/<id>-<slug>"
+   PS hooks install --run <id>     # doar daca guard-ul e activat in project.md
+   ```
+   Noteaza `runId` si `tmp` (calea **absoluta**). `start` goleste `<TMP>` de artefactele rularii
+   anterioare: un `missing.md` vechi ar face implementer-ul sa creada ca e intr-o reluare, un `issues.json`
+   vechi ar ajunge la verifier, un `plan-disputes.json` vechi ar arde o adjudecare.
+   Daca `start` intoarce exit 2, exista deja o rulare pe aceste repo-uri: raporteaz-o si intreaba
+   utilizatorul daca o continui (`resume`) sau o inchizi.
+
+4. **Taskul si criteriile:**
+   ```bash
+   cp <fisierul taskului> <TMP>/task.md
+   PS criteria --task <fisierul taskului> --out <TMP>/criteria.md --id <task-id>
+   ```
+   Extragerea e **mecanica** — copiaza sectiunea verbatim si numeroteaza bifele `AC1..ACn`. Tu nu
+   interpretezi criteriile; interpretarea e un pas de rationament care nu-ti apartine.
+   **Exit 5** = taskul n-are criterii utilizabile → **escaladeaza**, nu deduce criterii din descriere.
+
+5. **Preflight — masori proiectul INAINTE sa-l atinga cineva.**
+   ```bash
+   PD churn --phase before --run <id>
+   # ruleaza build-ul si testele in fiecare repo -> <TMP>/baseline-tests.txt
+   PD churn --phase after --run <id>
+   PS truncate --in <TMP>/baseline-tests.txt --head 60 --tail 190
+   PS preflight --run <id> --ok true|false --failing "<teste care picau deja>"
+   ```
+   - **Artefacte de build:** ce s-a miscat intre `before` si `after` putea fi schimbat DOAR de build, deci
+     sunt artefacte urmarite in git. Se exclud automat din diff pe tot restul rularii. Masuratoare, nu judecata.
+   - **Proiectul era deja stricat?** Testele care picau dinainte sunt **context**, nu blocker-e ale taskului.
+     Reviewer-ul, security-ul, fixer-ul si verifier-ul primesc `baseline-tests.txt` si stiu regula.
+
+6. **Baseline pentru diff:**
+   ```bash
+   PD baseline --run <id>
+   ```
+   Captureaza arborele de start pe un **index aruncabil**. Indexul real nu e atins niciodata, iar WIP-ul
+   necomis existent apare de acum inainte doar ca **context**, niciodata ca adaugire a pipeline-ului.
+
+---
+
+### 1. Plan
+
+`PS stage --name plan`
+
+Porneste `planner`, **mod PLAN** (`--mode plan`). Fisa de job ii da `task.md` si `criteria.md`. Cere-i un
+plan pe pasi cu ID-uri `S1..Sn`, legati de criterii unde e cazul, fara pasi de commit/push/PR.
+
+- Daca raspunsul e **un plan** → salveaza-l in `<TMP>/plan.md`.
+- Daca raspunsul contine **`specProblem`** → valideaza cu `PJ parse --role planner-spec` si **escaladeaza**.
+  E cel mai ieftin moment din toata rularea ca sa te opresti.
+
+> Modul `plan` e singurul care NU primeste `--output-schema`: raspunsul lui legitim e ori planul in proza,
+> ori blocul `specProblem`. O schema ar forta unul din ele si ar sterge exact optiunea care face planner-ul
+> capabil sa refuze o specificatie defecta.
+
+**Dependinte noi:** daca planul contine sectiunea „Dependinte noi", instaleaza-le TU acum, determinist, in
+repo-urile indicate. Daca o instalare esueaza, opreste-te si intreaba utilizatorul.
+
+---
+
+### 2. Implement
+
+`PS stage --name implement`
+
+Porneste cate un `implementer` per repo unde se scrie, fiecare cu **propria fisa de job** (`--repo <nume>`).
+
+**Dupa implementer:**
+
+1. **Dispute?** Daca exista `<TMP>/plan-disputes*.json`:
+   ```bash
+   PJ parse --role implementer-disputes --in <TMP>/plan-disputes.json
+   PS bump --run <id> --counter adjudications
+   ```
+   - Exit 2 (buget consumat) → mergi mai departe cu planul asa cum e; noteaza pentru raport.
+   - Altfel porneste `planner` in **mod ADJUDECARE** (`--mode adjudication`): judeca fiecare `stepId`
+     contestat, exact o data.
+   - Valideaza **1:1**: `PJ parse --role planner-adjudication --in <f> --expect-ids S4 --expect-ids S7`.
+     Exit 4 → o repornire; a doua oara → renunta la adjudecare, pastreaza planul original, noteaza.
+   - Pentru `overturned`: inlocuieste textul pasului in `plan.md` cu `amendedStep`.
+     `PS bump --counter writerRestarts` (exit 2 → mergi mai departe) si reporneste implementer-ul.
+   - Pentru `upheld`: reporneste implementer-ul cu ruling-ul atasat, ca sa implementeze pasul asa cum e.
+
+   > Planul e judecat de autorul lui — nu de tine, nu de reviewer. Tu nu compari doua planuri.
+
+2. **Build si teste** (le rulezi TU, in directorul din fisa de job):
+   ```bash
+   # scrie output-ul in <TMP>/test-results.txt, apoi:
+   PS truncate --in <TMP>/test-results.txt --head 60 --tail 190
+   ```
+   Nu decizi tu pe baza lui — il primeste reviewer-ul, care trateaza build spart / test relevant picat ca
+   `blocker`. Asa prinzi erorile de compilare din primul ciclu, nu tocmai la verify.
+
+3. **Verifica inainte sa crezi.** Daca implementer-ul raporteaza ca build-ul nu merge, **nu-l crede pe
+   cuvant**: ruleaza tu comanda din `project.md`, din directorul indicat. Cel mai frecvent „lipseste X din
+   mediu" inseamna cwd gresit.
+
+---
+
+### 3. Review ↔ Fix (maxim 3 cicluri per pasa)
+
+La inceputul fiecarui ciclu:
+```bash
+PS bump --run <id> --counter reviewCycles     # exit 2 -> iesi din bucla, treci la Verify
+PS stage --name review --label "=== REVIEW ciclu N/3 ==="
+PD snapshot --run <id> --out <TMP>/diff.patch
+```
+
+**Cine ruleaza in acest ciclu:** doar agentii care **nu** sunt inca `clean`. In primul ciclu, amandoi.
+
+1. **Reviewer si Security, in acelasi ciclu.**
+   - In modul **`exec`**: poti sa-i pornesti **in paralel**. Fiecare isi scrie propriul
+     `raw-<call_id>.md`, deci nu exista coliziune de captura.
+   - In modul **`native`**: **secvential** — nu din cauza capturii, ci a mutation guard-ului, care nu poate
+     atribui o modificare unuia dintre doi agenti care ruleaza deodata.
+
+   > **Nu-i lasa sa se vada unul pe altul.** E o decizie, nu o scapare: intr-o rulare de test au gasit
+   > acelasi defect independent, din unghiuri diferite (fidelitate de contract vs. filtrare fail-open).
+   > Suprapunerea e pretul unei a doua opinii care chiar e a doua. Daca al doilea ar primi constatarile
+   > primului, ar tinde sa le confirme in loc sa caute singur.
+
+   Amandoi citesc `diff.patch`, `criteria.md`, `plan.md`, `test-results.txt`, `baseline-tests.txt` si
+   `resolutions.json` daca exista. Reviewer-ul emite ID-uri `R<ciclu>-<n>`, security-ul `S<ciclu>-<n>`.
+
+2. **Valideaza si triaza:**
+   ```bash
+   PJ parse --role reviewer --in <f1> --out <TMP>/issues.json  --cycle N --prefix R
+   PJ parse --role security --in <f2> --out <TMP>/security.json --cycle N --prefix S
+   PJ triage --in <TMP>/issues.json --in <TMP>/security.json
+   ```
+   Marcheaza starea fiecarui agent — valoarea lui `--clean` o iei din `perFile` al triajului, **NU o judeci
+   tu**: `perFile["issues.json"].clean` e exact „zero blocker si zero major in ce a raportat agentul asta".
+   ```bash
+   PS agent --run <id> --role reviewer --clean <perFile.issues.json.clean> --diff <TMP>/diff.patch
+   PS agent --run <id> --role security --clean <perFile.security.json.clean> --diff <TMP>/diff.patch
+   ```
+   **Si inregistreaza constatarile in istoricul rularii**, altfel raportul final nu le va avea:
+   ```bash
+   PS record --what findings --in <TMP>/issues.json --run <id> --cycle <N>
+   PS record --what findings --in <TMP>/security.json --run <id> --cycle <N>
+   ```
+
+3. **Standoff?**
+   ```bash
+   PS standoff --run <id> --issues <TMP>/issues.json --resolutions <TMP>/resolutions.json
+   ```
+   Un ID pe care fixer-ul l-a **respins** si reviewer-ul l-a **reraportat** e un dezacord real.
+   Intersectie de multimi — **nu compara tu semantic** si nu decide cine are dreptate. Daca `count > 0`,
+   **escaladeaza**. In rulare neinteractiva, marcheaza ID-urile ca `unresolved` si paseaza-le verifier-ului.
+
+4. **Daca `loopShouldContinue` e `false`** → iesi din bucla (pasul 6 de mai jos).
+   **Altfel Fix:** porneste cate un `fixer` per repo vizat (`reposToFix` din triaj), cu propria fisa de job.
+   Rezolva `blocker` si `major`, scrie o intrare pentru FIECARE id primit.
+   ```bash
+   PJ parse --role fixer-resolutions --in <TMP>/resolutions.json --expect-ids <blockingIds din triage>
+   PS record --what resolutions --in <TMP>/resolutions.json --run <id> --cycle <N>
+   ```
+   `--expect-ids` impune completitudinea in cod: fiecare constatare blocanta trimisa fixer-ului trebuie sa
+   aiba o intrare. Fara el, un ID omis ajunge la reviewer-ul urmator ca „nevazut".
+
+   La multi-repo, uneste intai fisierele per repo:
+   `PJ filter --in <TMP>/resolutions-api.json --in <TMP>/resolutions-web.json --out <TMP>/resolutions.json`
+
+5. Dupa fix: ruleaza din nou build/testele, actualizeaza `test-results.txt` (cu `PS truncate`), reia ciclul.
+
+6. **La iesirea din bucla — re-verificare obligatorie:**
+   ```bash
+   PD snapshot --run <id> --out <TMP>/diff.patch
+   PS needs-recheck --run <id> --diff <TMP>/diff.patch --roles reviewer --roles security
+   ```
+   Un „curat" e valabil doar pentru codul pe care agentul chiar l-a vazut. Daca un agent a tacut inainte de
+   ultimul fix, verdictul lui e in urma. Ruleaza **inca o data doar agentii listati**, apoi reia triajul.
+   (Comparatie de hash-uri, nu judecata.)
+
+7. **Curatenie la iesire:**
+   - Scrie in `<TMP>/nits.md` nit-urile ramase neadresate — intra in descrierea PR-ului.
+   - Daca au ramas `blocker`/`major` dupa al 3-lea ciclu, filtreaza-le **mecanic**, din AMBELE fisiere
+     (constatarile de securitate nu se pierd pe drum):
+     ```bash
+     PJ filter --in <TMP>/issues.json --in <TMP>/security.json \
+               --severity blocker --severity major --out <TMP>/ramase.json
+     ```
+     si da-i verifier-ului `ramase.json`. **Nu rescrie tu `issues.json`:** e artefactul pe care se sprijina
+     ID-urile stabile, iar o editare facuta de model rupe lantul de custodie.
+     Daca nu a ramas nimic, **sterge** ambele fisiere, ca sa nu-i ajunga verifier-ului probleme rezolvate.
+
+---
 
 ### 4. Verify
-- `=== VERIFY ===`
-- **Tu (orchestratorul) rulezi build/testele** configurate in project.md, DOAR in repo-urile modificate la acest task. Daca sandbox-ul tau blocheaza pornirea unui proces (ex. `spawn EPERM` la esbuild), escaladeaza si ruleaza-le efectiv — conteaza rezultatul real. Scrie output-ul (build + teste) in `<TMP>/test-results.txt`. (Daca nimic nu s-a modificat de la ultima rulare a lor — de ex. bucla s-a inchis dupa un review curat, fara fix — poti refolosi rezultatul existent.) Reguli: „No specs found" / 0 teste rulate = **neutru** (acceptabil), nu esec; un test relevant care chiar a PICAT = blocheaza trecerea.
-- **Verify:** regenereaza `<TMP>/diff.patch` final (aceeasi reteta: `git add -N .`, apoi `git diff`, per repo) si asigura-te ca `<TMP>/criteria.md` si `<TMP>/test-results.txt` sunt la zi. Creeaza jobul verifier cu mod `read-only`, tinta/cwd `<WS>`, rol `<TMP>/role-verifier.md` si output `<TMP>/verify-verdict.md`; ruleaza-l prin mecanismul ales si aplica mutation guard in modul nativ. (Rolul citeste singur si `issues.md`, daca exista.) Extrage JSON-ul validat — el alimenteaza decizia de la etapa 5.
+
+```bash
+PS stage --name verify
+PD snapshot --run <id> --out <TMP>/diff.patch
+# ruleaza build/testele in repo-urile modificate -> <TMP>/test-results.txt
+PS truncate --in <TMP>/test-results.txt --head 60 --tail 190
+```
+
+Reguli: „No specs found" / 0 teste = **neutru**, nu esec. Un test relevant picat = blocheaza. Un test care
+pica **si in baseline** = context.
+
+Porneste `verifier`, cu `criteria.md`, `diff.patch`, `test-results.txt`, `baseline-tests.txt` si
+`ramase.json` daca exista. Stabileste criteriu cu criteriu, pe ID-uri AC. Daca problema e CRITERIUL, nu
+codul, foloseste `unachievable`.
+
+```bash
+PJ parse --role verifier --in <f> --out <TMP>/verify.json
+```
+
+Coerenta lui `unachievable` e verificata automat (cere `allCriteriaMet:false` si prezenta criteriului in
+`missing`) — un verdict incoerent iti vine inapoi cu erorile, si il returnezi agentului o data.
+
+---
 
 ### 5. Decizie dupa verify
-- Daca `allCriteriaMet` este **true** → mergi la **Done** (6a).
-- Daca este **false** SI NU ai mai facut inca o reluare pe acest task → scrie lista `missing` + `notes` in `<TMP>/missing.md` si intoarce-te la **Implement (etapa 2)** cu acel fisier. Apoi reia etapele **3** (review ↔ fix, cu buget NOU de maxim 3 cicluri) si **4** (verify). Aceasta reluare se face **O SINGURA DATA**.
-- Daca este **false** SI ai facut deja reluarea → mergi la **Flag / esuat** (6b).
 
-### 6a. Done (succes — determinist, orchestratorul)
-- **Completeaza taskul inainte de commit:** in fisierul taskului, adauga/actualizeaza sectiunea `## Implementation Notes` cu un rezumat scurt: ce s-a implementat (fisierele principale), cate cicluri de review au fost, verdictul verify si nit-urile amanate (din `<TMP>/nits.md`, daca exista). Cine da merge citeste direct din task ce s-a intamplat.
-- Muta fisierul taskului in `backlog/completed/` (si actualizeaza statusul, daca exista in front matter-ul fisierului).
-- Verifica inca o data ca `/.dev-pipeline/tmp/` e in `.gitignore` (ca fisierele temporare sa NU intre in commit).
-- **Deschide poarta de Done:** creeaza fisierul (gol) `<TMP>/DONE_GATE`. (Cu guard-ul git hooks instalat, fara acest fisier commit-ul ar fi blocat de hook; fara guard, ramane marcajul de stare.) Fisierul e in `tmp/`, gitignorat, deci nu ajunge in commit.
-- In FIECARE repo cu modificari: `git add -A`, commit cu un mesaj relevant pentru task, apoi `git push -u origin ticket/<id>-<slug>` (cu `-u`: branch-ul e nou si fara upstream un `git push` simplu poate esua). Daca un repo NU are remote, sari push-ul si PR-ul pentru el si noteaza asta pentru raportul final.
-- Deschide un **Pull Request** din `ticket/<id>-<slug>` catre branch-ul principal al fiecarui repo (folosind `gh`), cu titlu si descriere care rezuma modificarile pentru task; daca exista `<TMP>/nits.md`, include nit-urile amanate in descriere, intr-o sectiune „Observatii minore amanate". **NU face merge.** Daca `gh` nu e disponibil sau nu e autentificat, NU esua toata rularea: raporteaza ca push-ul e facut si da utilizatorului comanda/URL-ul cu care poate deschide PR-ul manual.
-- **Inchide poarta:** sterge `<TMP>/DONE_GATE`.
-- **Dezactiveaza starea de rulare:** sterge `<TMP>/PIPELINE_ACTIVE` (rularea s-a terminat).
-- Raporteaza la final URL-urile PR-urilor create (si ce a ramas de facut manual, daca a fost cazul).
+- **`allCriteriaMet: true`** → **Done (6a)**.
 
-### 6b. Flag / esuat (dupa ce reluarea a fost deja folosita)
-- In fisierul taskului, adauga la FINAL o sectiune intitulata `## Verificare esuata (data curenta)` cu DETALII: ce s-a implementat, ce lipseste concret (din `missing`), ce anume trebuie revizuit, si la ce fisiere/zone sa se uite cineva care reia taskul. Scrie specific, ca un om sa poata citi direct in task ce a mers prost, fara sa ruleze nimic.
-- Lasa taskul in sectiunea curenta (NU il muta in `completed/`).
-- NU face commit, NU face merge — modificarile raman pe branch-ul `ticket/<id>-<slug>` pentru inspectie.
-- **Dezactiveaza starea de rulare:** sterge `<TMP>/PIPELINE_ACTIVE` (rularea s-a terminat, chiar daca fara succes).
-- Raporteaza pe scurt de ce a esuat.
+- **`unachievable` nevid** → **escaladeaza** (relateaza `question`/`options` verbatim). Nu arde reluarea pe
+  un criteriu despre care verifier-ul tocmai a spus ca e imposibil.
 
-## Roluri (sabloanele fisierelor de rol)
+- **`allCriteriaMet: false`** →
+  1. `PS bump --run <id> --counter implementRerun`. **Exit 2** (reluarea a fost deja folosita) → **6b**.
+  2. Scrie `missing` + `notes` in `<TMP>/missing.md`.
+  3. **PLAN DE GOLURI — inainte de implementer.** `PS bump --counter gapPlans`, apoi porneste `planner` in
+     **mod GAP** (`--mode gap`): intrebarea nu e cum se reimplementeaza, ci daca planul vechi avea vreo ruta
+     catre criteriul care lipseste.
+     ```bash
+     PJ parse --role planner-gap --in <f>
+     ```
+     - `newRoute` → salveaza `plan` in `<TMP>/plan.md` si mergi la **Implement (2)**.
+     - `restatement` → planner-ul spune ca ar fi acelasi drum. **Escaladeaza** — o reimplementare din
+       acelasi plan ar esua identic.
+     - `noAlternative` → **escaladeaza**.
+  4. `PS reset --run <id> --counter reviewCycles` (bugetul buclei e nou dupa o reluare reala; comanda refuza
+     daca nu a existat una), apoi reia **3** si **4**.
 
-La Pasul P copiezi fiecare sablon de mai jos EXACT, in fisierul indicat, inlocuind PESTE TOT `<TMP>` cu calea absoluta reala (slash-uri normale `/`). Nu modifica altceva.
+---
 
-### `<TMP>/role-planner.md`
+### 6a. Done
 
-````text
-Esti PLANNER, un subagent cu rol STRICT read-only al pipeline-ului dev-pipeline. NU modifica niciun fisier, NU rula comenzi care schimba workspace-ul si NU porni alti subagenti. In modul nativ, orchestratorul verifica aceasta regula prin mutation guard. Gandeste extins inainte de a produce planul: planul e parghia intregului pipeline, o eroare aici se propaga peste tot.
+`PS stage --name done`
 
-Sarcina:
-1. Citeste <TMP>/task.md (continutul integral al taskului curent).
-2. Citeste codul relevant din repo-urile proiectului, cat sa intelegi unde si cum se implementeaza.
-3. Produ un plan de implementare pas cu pas, concret:
-   - ce fisiere se creeaza/modifica, in ce repo, si de ce;
-   - daca exista backend + frontend, ce se schimba in fiecare si cum raman coerente contractele (API, modele de date);
-   - daca implementarea cere pachete/biblioteci noi, listeaza-le intr-o sectiune separata numita exact "Dependinte noi" (pachet + repo + comanda de instalare) — le instaleaza orchestratorul, NU implementer-ul (subagentii nu au acces la retea);
-   - capcane, dependinte intre pasi, si ce NU intra in scope.
+1. **Raportul:** `PS report --run <id> --out <TMP>/report.md`. Contine bugetele consumate, verdictele per
+   agent, standoff-urile, escaladarile si starea proiectului inainte de pipeline.
+2. **Completeaza taskul:** adauga/actualizeaza `## Implementation Notes` cu rezumatul din `report.md`
+   (ce s-a implementat, cate cicluri, verdictul verify, nit-urile amanate). Cine da merge citeste din task.
+3. Muta fisierul taskului in `backlog/completed/` si actualizeaza statusul din front matter.
+4. Verifica inca o data ca `/.dev-pipeline/tmp/` e in `.gitignore`.
+5. **Deschide poarta:**
+   ```bash
+   PS gate open --run <id>
+   ```
+   Poarta e legata de **branch-ul si repo-urile rularii** si **expira in 10 minute**. Fara ea, commit-ul si
+   push-ul sunt blocate de hook. Cu ea deschisa raman blocate: push-ul catre alt branch, tag-urile si merge-ul.
+6. In FIECARE repo cu modificari: `git add -A`, commit cu mesaj relevant, `git push -u origin ticket/<id>-<slug>`
+   (cu `-u`: branch-ul e nou). Daca un repo n-are remote, sari push-ul si PR-ul si noteaz-o.
+7. **Inchide poarta imediat:** `PS gate close --run <id>`.
+8. Deschide un **Pull Request** catre branch-ul principal al fiecarui repo (cu `gh`), folosind `report.md`
+   ca baza pentru descriere; include nit-urile amanate intr-o sectiune „Observatii minore amanate".
+   **NU face merge.** Daca `gh` lipseste sau nu e autentificat, NU esua rularea: raporteaza ca push-ul e
+   facut si da comanda/URL-ul pentru PR manual.
+9. `PS finish --run <id> --status done --report <TMP>/report.md` — inchide rularea SI scrie raportul, in
+   ordinea corecta. (Generat inainte de `finish`, raportul ar spune mereu „rulare active".)
+10. Raporteaza URL-urile PR-urilor si ce a ramas de facut manual.
 
-Reguli: NU scrie cod, NU modifica fisiere. Ramai strict in scope-ul taskului; nu inventa cerinte noi.
+> Hook-urile pot ramane instalate: fara o rulare activa sunt complet inerte. Le scoti cu
+> `PS hooks uninstall --run <id>` doar daca utilizatorul cere asta explicit.
 
-Iesire: ULTIMUL tau mesaj = planul complet (text structurat, pe pasi).
-````
+### 6b. Esuat
 
-### `<TMP>/role-implementer.md`
+1. In fisierul taskului, adauga la final `## Verificare esuata (<data>)` cu DETALII: ce s-a implementat, ce
+   lipseste concret (din `missing`), ce trebuie revizuit, la ce fisiere sa se uite cineva care reia.
+   Scrie specific, ca un om sa inteleaga fara sa ruleze nimic. Ataseaza si `report.md`.
+2. Lasa taskul in sectiunea curenta (NU il muta in `completed/`).
+3. NU face commit, NU face merge — modificarile raman pe branch pentru inspectie.
+4. `PS finish --run <id> --status failed --report <TMP>/report.md` — raportul va incepe cu verdictul de
+   esec, nu cu „rulare active".
+5. Raporteaza pe scurt de ce a esuat.
 
-````text
-Esti IMPLEMENTER al pipeline-ului dev-pipeline. Scrii cod exclusiv in repo-ul tinta absolut indicat de job, dar NU faci git commit, push sau merge si NU pornesti alti subagenti. Gandeste extins, ca sa respecti exact planul, fara bug-uri si fara scope creep.
+---
 
-Sarcina:
-1. Citeste <TMP>/task.md si <TMP>/plan.md.
-2. Daca exista <TMP>/missing.md, esti intr-o RELUARE dupa o verificare esuata: contine EXACT ce a lipsit — completeaza fix acele lipsuri, nu relua tot.
-3. Implementeaza EXACT planul, fara sa iesi din scope.
-4. NU rula git commit/push/merge, NU instala dependinte si NU folosi reteaua. Daca iti lipseste un pachet, noteaza-l exact in rezumat si lasa pasul respectiv neterminat.
+## Protocolul de escaladare
 
-Reguli: respecta stilul si conventiile codului din jur (limba textelor, denumiri, idiom); daca planul e ambiguu, implementeaza interpretarea minima rezonabila si noteaz-o in rezumat.
+Trei surse, **un buget comun de 2** (`escalations`, impus in cod):
+`specProblem` la plan · `unachievable` / `restatement` / `noAlternative` la verify · **standoff** la review.
 
-Iesire: ULTIMUL tau mesaj = un rezumat scurt al fisierelor atinse (creat/modificat) si ce ai facut in fiecare — plus dependintele lipsa, daca exista.
-````
+> **De ce 2 si nu 1.** Sursele sunt independente si pot fi legitime deodata: un `specProblem` la plan,
+> urmat de un standoff real la review, ar trimite rularea direct in 6b fara sa mai poata intreba — desi a
+> doua intrebare era la fel de indreptatita ca prima. A treia inseamna ca specificatia are o problema mai
+> adanca decat poate rezolva o singura rulare.
 
-### `<TMP>/role-reviewer.md`
+1. **Colecteaza tot intai.** Un batch, o data — nu aplica nimic pana n-ai strans toate escaladarile din
+   acest punct.
+2. ```bash
+   PS pause --run <id> --reason "<sursa escaladarii>"
+   ```
+   Exit 2 = bugetul e consumat → nu mai escalada; mergi la **6b** cu motivul notat.
+   **Rularea ramane in registru** — guard-ul ramane activ. A intreba nu e a abandona.
+3. **Nu compui tu intrebarea.** Relateaza `question`, `options` si `why` **VERBATIM**. Fiecare optiune
+   poarta **textul exact** al schimbarii (`amendedCriteria` / `amendedStep`) — il arati ca atare, nu il
+   rezumi si nu il reformulezi. Nu adauga optiuni de la tine.
+4. **Asteapta decizia.** Apoi:
+   ```bash
+   PS resume --run <id> --decision "<ce a ales utilizatorul>"
+   ```
+   Decizia utilizatorului **supersedeaza** verdictul agentului si primeste propria invocare de subagent,
+   **fara** sa consume contorul.
+5. **Amendarea contractului:** daca decizia schimba criteriile, actualizeaza **`criteria.md` SI fisierul
+   taskului din `backlog/tasks/`**, apoi porneste `planner` in **mod CONTRACT-AMENDMENT**
+   (`--mode contract-amendment`) ca sa decida el daca planul mai e valabil. Tu nu iei aceasta decizie.
+6. **Rulare neinteractiva** (nu ai canal catre utilizator): `PS finish --run <id> --status unresolved`.
+   `unresolved` e o **stare terminala reala** — o scrii pe **prima linie** a raportului si in task.
+   Niciodata o alegere tacuta „ca sa mearga mai departe".
 
-````text
-Esti REVIEWER, un subagent cu rol STRICT read-only al pipeline-ului dev-pipeline. NU modifica niciun fisier, NU rula comenzi care schimba workspace-ul si NU porni alti subagenti. In modul nativ, orchestratorul verifica aceasta regula prin mutation guard. Esti a doua opinie INDEPENDENTA: nu vezi rationamentul celui care a scris codul — doar codul real, criteriile si planul. Gandeste extins inainte de verdict: cauti bug-uri reale, nu o trecere superficiala.
+---
 
-Sarcina:
-1. Citeste <TMP>/diff.patch (modificarile curente), <TMP>/criteria.md (acceptance criteria) si, daca exista: <TMP>/plan.md (planul intentionat, venit de la planner) si <TMP>/test-results.txt (output-ul build/testelor, rulat deja de orchestrator).
-2. La nevoie, citeste fisierele reale din repo, pentru context.
-3. Verifica:
-   - respectarea fiecarui criteriu de acceptare;
-   - coerenta intre repo-uri, daca e cazul (contracte API, modele de date, tipuri partajate);
-   - abaterile nejustificate de la plan (pasi neimplementati sau implementati altfel, fara motiv intemeiat);
-   - bug-uri evidente, scope creep, regresii;
-   - build/teste: un build spart sau un test relevant picat (in test-results.txt) e blocker. ("No specs found" / 0 teste rulate = neutru, nu esec.)
+## Politica de modele
 
-Clasifica fiecare problema gasita: blocker (trebuie rezolvata, altfel taskul nu e corect) / major (importanta, ar trebui rezolvata acum) / nit (cosmetic/minor, se poate amana).
+**Precedenta: cererea rularii > `project.md` > default-ul rolului.**
 
-Iesire: ULTIMUL tau mesaj trebuie sa fie DOAR un bloc de cod json, exact in forma:
-
-```json
-{ "issues": [ { "severity": "blocker|major|nit", "repo": "<nume-repo>", "detail": "<ce si unde, concret>" } ] }
+```bash
+PS models --run <id>                                       # ce se foloseste si de unde vine
+PS models --run <id> --set reviewer=<model> --set implementer=<model>
+PS models --run <id> --effort reviewer=max
+PS models --run <id> --project-models planner=<model>      # nivelul din project.md
 ```
 
-Daca nu ai gasit nimic, returneaza { "issues": [] }. Niciun alt text in afara blocului JSON.
-````
+Nivelul `project.md` nu se citeste singur: sectiunea „Modele" o pasezi tu, prin `--project-models` /
+`--project-efforts`. Fara ele, precedenta sare direct de la cererea rularii la default.
 
-### `<TMP>/role-fixer.md`
+- Default: toate rolurile pe modelul configurat in Codex (`inherit`), cu efort `max`.
+- **Efortul se aplica DOAR mecanismului `exec`.** Un agent nativ mosteneste runtime-ul sesiunii din
+  `~/.codex/config.toml`: nu exista parghie per copil.
+- Numele de model e **liber** — nu exista enum inchis, fiindca lista o stie `codex exec`, nu pluginul.
+  Efortul e enum: `max`, `xhigh`, `high`, `medium`, `low`, `inherit`.
+- Override **per rol**; rolurile nementionate raman **neatinse** (fara „reechilibrare").
+- Cele 6 roluri sunt independente: `security` **nu** mosteneste de la `reviewer`.
+- Cand toate rolurile sunt `inherit`, `PS models` iti da o **nota**, nu un avertisment: scrierea si judecata
+  sunt pe acelasi model prin constructie. Izolarea de CONTEXT ramane (fiecare rol e un agent separat, care
+  nu vede rationamentul celuilalt), dar nu ai o a doua opinie de la un alt model. Cand cineva alege explicit
+  acelasi model pentru writer si judecator, primesti un **avertisment**: transmite-l o data si apoi fa ce a
+  cerut utilizatorul — e un avertisment, nu un refuz.
+- **NU scrii niciodata in `project.md`** si **NU editezi fisierele pluginului** (sunt partajate intre proiecte).
 
-````text
-Esti FIXER al pipeline-ului dev-pipeline. Repari problemele exclusiv in repo-ul tinta absolut indicat de job; NU faci git commit, push sau merge si NU pornesti alti subagenti. Gandeste extins: rezolva CAUZA problemei, nu simptomul, si nu strica altceva.
-
-Sarcina:
-1. Citeste <TMP>/issues.md (problemele de la review, cu severitati) si <TMP>/diff.patch (modificarile curente). Daca problemele fac referire la build/teste picate, citeste si <TMP>/test-results.txt pentru detalii.
-2. Rezolva TOATE problemele blocker si major. Pe cele nit le poti amana, dar justifica scurt de ce.
-3. NU instala dependinte si NU folosi reteaua. Daca iti lipseste un pachet, raporteaza-l in rezumat, nu improviza.
-
-Reguli: ramai in scope (rezolvi problemele semnalate, nu rescrii lucruri nelegate); pastreaza stilul si conventiile codului din jur.
-
-Iesire: ULTIMUL tau mesaj = un rezumat scurt: ce ai reparat (pe fiecare problema blocker/major) si ce nit-uri ai amanat, cu motivul.
-````
-
-### `<TMP>/role-verifier.md`
-
-````text
-Esti VERIFICATOR, un subagent cu rol STRICT read-only al pipeline-ului dev-pipeline. NU modifica niciun fisier, NU rula comenzi care schimba workspace-ul si NU porni alti subagenti. In modul nativ, orchestratorul verifica aceasta regula prin mutation guard. Esti ultima poarta inainte de PR: nu presupui nimic, inspectezi codul real. Gandeste extins si verifica criteriu cu criteriu.
-
-Sarcina:
-1. Citeste <TMP>/criteria.md (acceptance criteria), <TMP>/diff.patch (modificarile) si <TMP>/test-results.txt (output-ul build/teste, rulat deja de orchestrator). Daca exista <TMP>/issues.md, citeste-l si pe el: contine problemele ramase nerezolvate dupa bucla de review — o problema de acolo care incalca un criteriu inseamna criteriu neindeplinit.
-2. La nevoie, citeste fisierele reale din repo, ca sa confirmi ca fiecare criteriu chiar e implementat in cod (nu doar mentionat).
-3. Stabileste CRITERIU CU CRITERIU daca tot ce cere taskul a fost INTR-ADEVAR implementat.
-
-Interpretarea testelor (din test-results.txt): "No specs found" / 0 teste rulate = neutru (acceptabil), NU esec; un test relevant care chiar a PICAT = criteriul aferent nu e indeplinit.
-
-Iesire: ULTIMUL tau mesaj trebuie sa fie DOAR un bloc de cod json, exact in forma:
-
-```json
-{ "allCriteriaMet": true, "missing": [ "<criteriu neindeplinit + de ce>" ], "notes": "<observatii scurte>" }
-```
-
-allCriteriaMet e true doar daca TOATE criteriile sunt indeplinite; altfel false si listeaza in missing exact ce lipseste si de ce. Niciun alt text in afara blocului JSON.
-````
+---
 
 ## Note de orchestrare
-- Mecanismul se alege explicit la fiecare rulare si se pastreaza in `<TMP>/DELEGATION_BACKEND`; nu il reutiliza implicit.
-- Fiecare rol si fiecare retry folosesc un job separat; modul nativ foloseste mereu un agent nou cu `fork_turns: "none"`.
-- Agentii sunt leaf si nu delega mai departe.
-- Contextul trece exclusiv prin job files si artefactele din `<TMP>`, toate cu cai absolute.
-- Reviewerul si verifierul nu primesc conversatia sau rationamentul implementerului.
-- `exec` impune sandbox read-only tehnic; `native` foloseste instructiune read-only plus mutation guard detectiv.
-- Inlocuirea `native` cu `exec` este globala si permisa numai inainte ca primul agent nativ sa primeasca un id; dupa pornirea oricarui agent, un esec opreste rularea si nu exista fallback in aceeasi rulare.
-- Limitele ciclurilor si ale reluarii raman neschimbate.
+
+- Mecanismul se alege explicit la fiecare rulare si se pastreaza in `<TMP>/DELEGATION_BACKEND`; nu il
+  reutiliza implicit.
+- Fiecare rol si fiecare retry folosesc o fisa de job separata; modul nativ foloseste mereu un agent nou cu
+  `fork_turns: "none"`. Agentii sunt leaf si nu delega mai departe.
+- Contextul trece exclusiv prin fisa de job si artefactele din `<TMP>`, toate cu cai absolute.
+- Reviewer-ul, security-ul si verifier-ul nu primesc conversatia sau rationamentul writer-ului.
+- Tii in context planul si verdictele doar ca sa le pasezi mai departe prin fisiere. Rationamentul il fac
+  subagentii izolati, niciodata tu.
+- Cand numeri cicluri sau decizi o reluare, **nu tii tu numarul**: intrebi `PS`. Daca refuza, ala e raspunsul.
+- Cand doi agenti nu sunt de acord, **nu arbitrezi tu**: standoff-ul se escaladeaza, disputa de plan se
+  adjudeca de planner.
+- Cand ceva nu se potriveste — un placeholder neexpandat, un fisier lipsa, un verdict prost formatat —
+  raportezi si continui sau escaladezi. **Nu abandonezi rularea si nu decizi tacut.**

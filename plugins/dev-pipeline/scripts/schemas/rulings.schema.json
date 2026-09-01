@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Adjudecarea disputelor de plan (planner, mod adjudication)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["rulings"],
+  "properties": {
+    "rulings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stepId", "verdict", "reason", "amendedStep"],
+        "properties": {
+          "stepId": { "type": "string" },
+          "verdict": { "type": "string", "enum": ["overturned", "upheld"] },
+          "reason": { "type": "string" },
+          "amendedStep": { "type": ["string", "null"], "description": "Textul NOU si complet al pasului. Obligatoriu cand verdict e overturned; null cand e upheld." }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Plan de goluri (planner, mod gap)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["routeChange", "why", "plan"],
+  "properties": {
+    "routeChange": {
+      "type": "string",
+      "enum": ["newRoute", "restatement", "noAlternative"],
+      "description": "newRoute = exista alta ruta catre criteriu; restatement = acelasi drum spus altfel; noAlternative = nu exista ruta."
+    },
+    "why": { "type": "string" },
+    "plan": { "type": ["string", "null"], "description": "Planul nou, pe pasi S1..Sn. Obligatoriu cand routeChange e newRoute; null altfel." }
+  }
+}

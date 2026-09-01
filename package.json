@@ -1,0 +1,13 @@
+{
+  "name": "codex-dev-pipeline",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Repo-ul pluginului Codex dev-pipeline. Aici sta doar harnasamentul de teste; pluginul in sine nu are dependinte.",
+  "scripts": {
+    "test": "node plugins/dev-pipeline/tests/run.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

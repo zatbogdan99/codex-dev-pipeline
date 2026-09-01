@@ -1,0 +1,43 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Verdict de verificare finala",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["allCriteriaMet", "missing", "unachievable", "notes"],
+  "properties": {
+    "allCriteriaMet": { "type": "boolean", "description": "true DOAR daca toate criteriile sunt indeplinite." },
+    "missing": {
+      "type": "array",
+      "description": "Lista goala daca nu lipseste nimic.",
+      "items": { "type": "string", "description": "Incepe cu ID-ul criteriului: 'AC2 — ce lipseste si de ce'." }
+    },
+    "unachievable": {
+      "type": "array",
+      "description": "Lista goala in mod normal. Nevida DOAR cand problema e CRITERIUL, nu codul: cere allCriteriaMet false, iar criteriul trebuie sa apara si in missing.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["criterion", "why", "question", "options"],
+        "properties": {
+          "criterion": { "type": "string" },
+          "why": { "type": "string" },
+          "question": { "type": "string", "description": "Intrebarea pentru utilizator; orchestratorul o transmite verbatim." },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["label", "amendedCriteria", "acceptAsIs"],
+              "properties": {
+                "label": { "type": "string" },
+                "amendedCriteria": { "type": ["string", "null"], "description": "Textul EXACT al criteriului modificat, sau null." },
+                "acceptAsIs": { "type": ["boolean", "null"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "notes": { "type": "string", "description": "Observatii scurte, inclusiv ce era stricat dinainte. Sir gol daca nu ai nimic de spus." }
+  }
+}
